@@ -1,0 +1,15 @@
+[package]
+name = "memcage-cache"
+description = "Shared host build caches with an LRU disk cap for memcage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+memcage-core.workspace = true
+
+[lints]
+workspace = true

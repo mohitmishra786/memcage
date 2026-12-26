@@ -1,0 +1,15 @@
+//! Shared types, traits, and errors used by every `memcage` crate.
+//!
+//! This crate is platform-agnostic and performs no I/O.
+
+mod budget;
+mod error;
+mod lease;
+mod pressure;
+mod sandbox;
+
+pub use budget::{BudgetStatus, MachineProfile, MemoryBudget};
+pub use error::{MemcageError, Result};
+pub use lease::LeaseHandle;
+pub use pressure::{PressureLevel, WatchdogCallback};
+pub use sandbox::{SandboxSpec, SandboxTier};

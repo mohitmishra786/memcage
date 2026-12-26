@@ -1,0 +1,25 @@
+[package]
+name = "memcage-cli"
+description = "Command-line interface for memcage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "memcage"
+path = "src/main.rs"
+
+[dependencies]
+memcage-core.workspace = true
+memcage-lease.workspace = true
+memcage-watchdog.workspace = true
+memcage-seatbelt.workspace = true
+memcage-microvm.workspace = true
+memcage-cache.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

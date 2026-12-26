@@ -1,0 +1,16 @@
+[package]
+name = "memcage-watchdog"
+description = "Memory footprint and VM pressure monitoring for memcage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+memcage-core.workspace = true
+memcage-lease.workspace = true
+
+[lints]
+workspace = true

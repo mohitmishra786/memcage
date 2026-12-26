@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Mohit Mishra"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mohitmishra786/memcage"
+
+[workspace.dependencies]
+memcage-core = { path = "crates/memcage-core", version = "0.1.0" }
+memcage-lease = { path = "crates/memcage-lease", version = "0.1.0" }
+memcage-watchdog = { path = "crates/memcage-watchdog", version = "0.1.0" }
+memcage-seatbelt = { path = "crates/memcage-seatbelt", version = "0.1.0" }
+memcage-microvm = { path = "crates/memcage-microvm", version = "0.1.0" }
+memcage-cache = { path = "crates/memcage-cache", version = "0.1.0" }
+
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "process", "rt", "signal", "time"] }
+tracing = "0.1"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+# The scaffold declares dependencies that later work will use. Remove these two
+# entries once every crate has a real implementation.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+unused_workspace_dependencies = "allow"

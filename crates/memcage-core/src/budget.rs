@@ -1,0 +1,140 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{MemcageError, Result};
+
+/// Physical memory class of the host machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MachineProfile {
+    /// 8 GB of unified memory.
+    Ram8Gb,
+    /// 16 GB of unified memory; the primary design target.
+    Ram16Gb,
+    /// 32 GB of unified memory.
+    Ram32Gb,
+    /// Any other memory size.
+    Custom {
+        /// Total physical memory in MiB.
+        total_mb: u64,
+    },
+}
+
+impl MachineProfile {
+    /// Total physical memory in MiB.
+    #[must_use]
+    pub const fn total_mb(self) -> u64 {
+        match self {
+            Self::Ram8Gb => 8 * 1024,
+            Self::Ram16Gb => 16 * 1024,
+            Self::Ram32Gb => 32 * 1024,
+            Self::Custom { total_mb } => total_mb,
+        }
+    }
+}
+
+/// Memory and idle-time limits applied to one lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryBudget {
+    /// Footprint in MiB at which the supervisor is notified.
+    pub soft_limit_mb: u64,
+    /// Footprint in MiB at which the process group is terminated.
+    pub hard_limit_mb: u64,
+    /// Seconds a lease may stay idle before it is reaped.
+    pub idle_ttl_secs: u64,
+}
+
+impl MemoryBudget {
+    /// Checks that the limits are non-zero, ordered, and fit on `machine`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemcageError::InvalidBudget`] when any of those checks fail.
+    pub fn validate(&self, machine: MachineProfile) -> Result<()> {
+        let reason = if self.soft_limit_mb == 0 {
+            "soft limit must be greater than zero".to_owned()
+        } else if self.soft_limit_mb > self.hard_limit_mb {
+            format!(
+                "soft limit ({} MiB) exceeds hard limit ({} MiB)",
+                self.soft_limit_mb, self.hard_limit_mb
+            )
+        } else if self.hard_limit_mb > machine.total_mb() {
+            format!(
+                "hard limit ({} MiB) exceeds physical memory ({} MiB)",
+                self.hard_limit_mb,
+                machine.total_mb()
+            )
+        } else {
+            return Ok(());
+        };
+        Err(MemcageError::InvalidBudget(reason))
+    }
+
+    /// Classifies a measured footprint against the limits.
+    #[must_use]
+    pub const fn status(&self, footprint_mb: u64) -> BudgetStatus {
+        if footprint_mb >= self.hard_limit_mb {
+            BudgetStatus::HardLimit
+        } else if footprint_mb >= self.soft_limit_mb {
+            BudgetStatus::SoftLimit
+        } else {
+            BudgetStatus::Within
+        }
+    }
+}
+
+/// Position of a measured footprint relative to a [`MemoryBudget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetStatus {
+    /// Below the soft limit.
+    Within,
+    /// At or above the soft limit, below the hard limit.
+    SoftLimit,
+    /// At or above the hard limit.
+    HardLimit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn budget(soft_limit_mb: u64, hard_limit_mb: u64) -> MemoryBudget {
+        MemoryBudget {
+            soft_limit_mb,
+            hard_limit_mb,
+            idle_ttl_secs: 300,
+        }
+    }
+
+    #[test]
+    fn profiles_report_total_memory() {
+        assert_eq!(MachineProfile::Ram16Gb.total_mb(), 16_384);
+        assert_eq!(
+            MachineProfile::Custom { total_mb: 24_576 }.total_mb(),
+            24_576
+        );
+    }
+
+    #[test]
+    fn validation_accepts_ordered_limits_that_fit() {
+        assert!(budget(4096, 6144).validate(MachineProfile::Ram16Gb).is_ok());
+        assert!(budget(8192, 8192).validate(MachineProfile::Ram8Gb).is_ok());
+    }
+
+    #[test]
+    fn validation_rejects_zero_inverted_and_oversized_limits() {
+        for bad in [budget(0, 1024), budget(2048, 1024), budget(4096, 16_384)] {
+            assert!(matches!(
+                bad.validate(MachineProfile::Ram8Gb),
+                Err(MemcageError::InvalidBudget(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn limits_are_inclusive() {
+        let b = budget(100, 200);
+        assert_eq!(b.status(99), BudgetStatus::Within);
+        assert_eq!(b.status(100), BudgetStatus::SoftLimit);
+        assert_eq!(b.status(199), BudgetStatus::SoftLimit);
+        assert_eq!(b.status(200), BudgetStatus::HardLimit);
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "memcage-lease"
+description = "Process-group leases, idle reaping, and orphan sweeping for memcage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+memcage-core.workspace = true
+
+[lints]
+workspace = true

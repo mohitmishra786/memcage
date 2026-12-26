@@ -1,0 +1,30 @@
+name: Release (macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build aarch64-apple-darwin
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --target aarch64-apple-darwin -p memcage-cli
+      - uses: actions/upload-artifact@v7
+        with:
+          name: memcage-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release/memcage
+          if-no-files-found: error
