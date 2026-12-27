@@ -11,6 +11,10 @@ repository.workspace = true
 [dependencies]
 memcage-core.workspace = true
 memcage-lease.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

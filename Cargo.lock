@@ -205,6 +205,7 @@ name = "memcage-cache"
 version = "0.0.1"
 dependencies = [
  "memcage-core",
+ "tempfile",
 ]
 
 [[package]]
@@ -257,8 +258,10 @@ dependencies = [
 name = "memcage-watchdog"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "memcage-core",
  "memcage-lease",
+ "tempfile",
 ]
 
 [[package]]

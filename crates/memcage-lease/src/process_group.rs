@@ -138,6 +138,40 @@ impl Lease {
         Ok(wait_child(id, libc::WSTOPPED)?.map(LeaderEvent::Suspended))
     }
 
+    /// Calls `notify` from another thread as soon as the leader has exited, so
+    /// that a supervisor does not need to poll for it.
+    ///
+    /// `notify` is called once, also when the lease is terminated or dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the thread cannot be started.
+    pub fn on_exit(&self, notify: impl FnOnce() + Send + 'static) -> Result<()> {
+        let id = self.leader.pid.unsigned_abs();
+        std::thread::Builder::new()
+            .name("memcage-wait".to_owned())
+            .spawn(move || {
+                // SAFETY: an all-zero `siginfo_t` is valid.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // Leaves the leader unreaped, see `observe`. Any error except an
+                // interruption means that it was reaped meanwhile.
+                // SAFETY: `info` is valid for writes.
+                while unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        id,
+                        &raw mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                } != 0
+                    && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                {
+                }
+                notify();
+            })?;
+        Ok(())
+    }
+
     /// Sends `signal` to every process of the lease.
     ///
     /// # Errors

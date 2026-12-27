@@ -123,18 +123,61 @@ The watchdog combines two signals:
 - **VM pressure.** `kern.memorystatus_vm_pressure_level` reports the state of the
   whole system as normal, warning, or critical.
 
+The supervisor samples both every 100 ms, in the process that started the
+command. The footprint is summed over every process of the lease.
+
 | Condition | Response |
 | --- | --- |
 | Footprint reaches the soft limit | `WatchdogCallback::on_soft_limit` |
-| Footprint reaches the hard limit | Terminate the process group |
+| Footprint reaches the hard limit | `on_hard_limit`, then terminate the group, or suspend it if configured |
 | System pressure changes | `WatchdogCallback::on_pressure` |
+| System pressure becomes critical | Nothing further, or suspend or terminate the group if configured |
+
+- **Hysteresis.** A limit counts as left once the footprint is 5 % below it, and
+  soft-limit notices are at least 30 s apart. Rising pressure is reported at
+  once, falling pressure after it stayed lower for 2 s. None of this delays the
+  hard limit.
+- **Callbacks** run on their own thread behind a short queue. Enforcement never
+  waits for one, so a callback that hangs costs notices, not protection.
+- **Suspended groups** resume when the reason is gone: the budget was raised, or
+  the pressure is no longer critical. The budget is read from the lease database
+  every 500 ms, so another process can change it.
+- **Failure.** If the footprint can no longer be measured, the group is
+  terminated instead of running on without a limit.
+
+Memory that a process allocates and fills within one interval can exceed the hard
+limit before the next sample. The limit bounds how long that lasts, not how much.
 
 ## Shared caches
 
-Sandboxes mount host-side `cargo`, `uv`, and `pnpm` caches instead of keeping
-private copies. A sweep evicts the least recently used entries until the total
-fits under a disk cap. Selecting what to evict is a pure function, separate from
-the code that deletes files.
+Commands share host-side caches instead of keeping private copies. They live in
+`~/.cache/memcage`, and environment variables point the tools at them.
+
+| Directory | Variables | Evicted |
+| --- | --- | --- |
+| `cargo-target/<workspace>` | `CARGO_TARGET_DIR` | per workspace |
+| `sccache` | `SCCACHE_DIR` | as a whole |
+| `uv` | `UV_CACHE_DIR` | as a whole |
+| `pnpm` | `PNPM_CONFIG_STORE_DIR`, `npm_config_store_dir`, `PNPM_STORE_DIR` | as a whole |
+| `app-bundles/<bundle>` | none | per bundle |
+
+Workspaces do not share a Cargo target directory, because Cargo locks it for the
+length of a build. Caches with an internal index are evicted as a whole, because
+only their tool can remove parts of them safely.
+
+A sweep evicts the least recently used entries until the total fits under a cap
+of 10 GiB, unless configured. Selecting what to evict is a pure function,
+separate from the code that deletes files.
+
+- **Last use** is the latest time a file in the entry was read, written, or
+  linked to. APFS updates read times lazily, so it is approximate.
+- **Running commands** hold a shared file lock on their caches, and a sweep skips
+  entries that it cannot lock exclusively. The kernel drops the lock with the
+  process, so a crash never leaves one behind.
+- **Atomicity.** An entry is renamed into a trash directory and then deleted. An
+  interrupted deletion is finished by the next sweep.
+- **Sizes** are allocated blocks. Space shared with clones or outside links counts
+  fully, so a sweep may free less than it reports.
 
 ## Platform support
 

@@ -134,6 +134,22 @@ fn background_processes_do_not_outlive_the_leader() {
 }
 
 #[test]
+fn the_exit_of_the_leader_is_announced() {
+    let (sender, exited) = std::sync::mpsc::channel();
+    let (mut lease, tree) = spawn_tree("echo $$; sleep 60", 1);
+    let notify = sender.clone();
+    lease.on_exit(move || notify.send(1).unwrap()).unwrap();
+    assert!(exited.recv_timeout(Duration::from_millis(50)).is_err());
+    lease.signal(libc::SIGKILL).unwrap();
+    assert_eq!(exited.recv_timeout(Duration::from_secs(5)), Ok(1));
+    lease.terminate().unwrap();
+    // The leader is reaped by now, and waiting for it still ends.
+    lease.on_exit(move || sender.send(2).unwrap()).unwrap();
+    assert_eq!(exited.recv_timeout(Duration::from_secs(5)), Ok(2));
+    assert_eq!(survivors(&tree), []);
+}
+
+#[test]
 fn a_missing_program_is_an_error() {
     assert!(Lease::spawn(&mut Command::new("/nonexistent"), DEFAULT_GRACE).is_err());
 }
