@@ -96,6 +96,15 @@ const GUI: &str = r#"(allow mach-register)
     (global-name "com.apple.windowmanager.server"))
 "#;
 
+/// Traffic within this machine.
+///
+/// The only hosts that a policy can name are `*` and `localhost`, and as a local
+/// address `localhost` stands for every address of the machine. The kernel
+/// checks a TCP listener when it starts to listen, not when it accepts, so a
+/// listener on `0.0.0.0` is reachable from the network. Rules on the remote
+/// address do not help: they are ignored or prevent listening altogether.
+/// Outgoing connections and datagrams in both directions are checked against
+/// the remote address and stay on this machine.
 const LOCALHOST: &str = r#"(allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))

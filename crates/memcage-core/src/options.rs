@@ -50,7 +50,11 @@ macro_rules! named_values {
 pub enum NetworkMode {
     /// No network access.
     Deny,
-    /// Loopback addresses only.
+    /// Connections and datagrams within this machine only.
+    ///
+    /// macOS cannot restrict where a TCP server listens: one that chooses
+    /// `0.0.0.0` instead of `127.0.0.1` accepts connections from other machines.
+    /// Use [`NetworkMode::Deny`] when that matters.
     Localhost,
     /// Unrestricted network access.
     Allow,

@@ -45,6 +45,19 @@ matching rule decides, so a policy goes from general to specific:
 | `build` | loopback | `/private/tmp` and `$TMPDIR` |
 | `gui-tier4` | loopback | a private directory, deleted afterwards |
 
+**Limit of the loopback mode.** Outgoing connections, and datagrams in both
+directions, cannot leave the machine. TCP listeners are different. A policy can
+name only `*` and `localhost` as hosts, `localhost` matches every address of the
+machine when it describes the local end, and the kernel checks a listener in
+`listen` but not in `accept`. A sandboxed server that listens on `0.0.0.0`, `::`,
+or a LAN address is therefore reachable from other machines, exactly as without
+a sandbox. This was measured on macOS 15.8 and 26.7 with a peer behind a `utun`
+interface: it completed the handshake and exchanged data with a `0.0.0.0`
+listener, but got a reset from a `127.0.0.1` listener. Every variant of the rules
+either left this open or also refused listeners on `127.0.0.1`. Use the network
+mode `deny`, which refuses all listeners, for commands that are not trusted to
+choose their address; the macOS application firewall is a second line of defence.
+
 Policy compilation is pure string generation and is tested on every platform.
 Paths are escaped, and relative or malformed paths are rejected, so that a path
 can never inject policy rules. Seatbelt matches resolved paths, so symlinks are

@@ -184,7 +184,7 @@ fn network_modes_are_enforced() {
 }
 
 #[test]
-fn servers_can_listen_on_loopback_only_when_allowed() {
+fn servers_can_listen_only_when_allowed() {
     let home = Home::new();
     let listens = |network, address: &str| {
         let options = PolicyOptions {
@@ -198,9 +198,14 @@ fn servers_can_listen_on_loopback_only_when_allowed() {
             .status
             .success()
     };
-    assert!(!listens(NetworkMode::Deny, "127.0.0.1"));
+    for address in ["127.0.0.1", "0.0.0.0"] {
+        assert!(!listens(NetworkMode::Deny, address), "{address}");
+        assert!(listens(NetworkMode::Allow, address), "{address}");
+    }
     assert!(listens(NetworkMode::Localhost, "127.0.0.1"));
-    assert!(!listens(NetworkMode::Localhost, "0.0.0.0"));
+    // A documented gap: Seatbelt has no rule that permits the line above and
+    // forbids this one. If this ever fails, the documentation can be relaxed.
+    assert!(listens(NetworkMode::Localhost, "0.0.0.0"));
 }
 
 #[test]
