@@ -27,6 +27,36 @@ pub enum MemcageError {
     #[error("invalid lease transition: {0}")]
     InvalidLeaseTransition(String),
 
+    /// An option has a value that `memcage` does not accept.
+    #[error("invalid option: {0}")]
+    InvalidOption(String),
+
+    /// No lease has the given identifier.
+    #[error("no lease with ID {0}")]
+    LeaseNotFound(String),
+
+    /// Processes were still alive after every termination attempt.
+    #[error("process group {pgid} still has {survivors} live processes after SIGKILL")]
+    TerminationFailed {
+        /// Process group that was signalled.
+        pgid: i32,
+        /// Number of processes still running.
+        survivors: usize,
+    },
+
+    /// Persisted state could not be read or written.
+    #[error("state database: {0}")]
+    Storage(String),
+
+    /// An external program needed for the operation is missing or failed.
+    #[error("{program}: {reason}")]
+    ExternalTool {
+        /// Program that was invoked or looked up.
+        program: String,
+        /// What went wrong.
+        reason: String,
+    },
+
     /// An underlying I/O operation failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),

@@ -29,6 +29,25 @@ pub enum LeaseEvent {
 }
 
 impl LeaseState {
+    /// Name used in storage and in listings.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Idle => "idle",
+            Self::Reaping => "reaping",
+            Self::Released => "released",
+        }
+    }
+
+    /// Parses a name produced by [`LeaseState::as_str`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Active, Self::Idle, Self::Reaping, Self::Released]
+            .into_iter()
+            .find(|state| state.as_str() == name)
+    }
+
     /// Returns the state that follows `self` after `event`.
     ///
     /// # Errors
@@ -64,6 +83,19 @@ mod tests {
             state = state.apply(event).unwrap();
             assert_eq!(state, expected);
         }
+    }
+
+    #[test]
+    fn names_round_trip() {
+        for state in [
+            LeaseState::Active,
+            LeaseState::Idle,
+            LeaseState::Reaping,
+            LeaseState::Released,
+        ] {
+            assert_eq!(LeaseState::from_name(state.as_str()), Some(state));
+        }
+        assert_eq!(LeaseState::from_name("Active"), None);
     }
 
     #[test]

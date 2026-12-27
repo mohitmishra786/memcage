@@ -23,4 +23,12 @@ pub trait WatchdogCallback: Send + Sync {
 
     /// Called when `lease` reaches the soft limit of its budget.
     fn on_soft_limit(&self, lease: &LeaseHandle);
+
+    /// Called when `lease` reaches its hard limit, just before enforcement.
+    ///
+    /// The watchdog does not wait for this method to return. The default does
+    /// nothing.
+    fn on_hard_limit(&self, lease: &LeaseHandle, footprint_mb: u64) {
+        let _ = (lease, footprint_mb);
+    }
 }

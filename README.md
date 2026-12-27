@@ -50,7 +50,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
 
 ## Development
 
-Requires Rust 1.85 or newer. The workspace also builds and tests on Linux, where
+Requires Rust 1.89 or newer. The workspace also builds and tests on Linux, where
 macOS-only operations return `MemcageError::UnsupportedPlatform`.
 
 ```sh
