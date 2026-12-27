@@ -21,6 +21,8 @@ pub enum CloneMethod {
 
 /// Clones the directory `source` to `destination`, which must not exist yet.
 ///
+/// Files keep their modification times, which build tools rely on. Directories
+/// in a copy-on-write clone do not, because `clonefile` creates them anew.
 /// Symlinks inside the tree are kept as they are. Sockets, pipes, and devices
 /// are left out of an ordinary copy.
 ///
@@ -188,7 +190,8 @@ mod tests {
             for name in ["sub", "sub/file", "sub/sealed", "sub/sealed/file"] {
                 let of = |root: &Path| {
                     let metadata = fs::metadata(root.join(name)).unwrap();
-                    (metadata.permissions(), metadata.modified().unwrap())
+                    let modified = metadata.is_file().then(|| metadata.modified().unwrap());
+                    (metadata.permissions(), modified)
                 };
                 assert_eq!(of(clone), of(&self.source), "{name}");
             }
