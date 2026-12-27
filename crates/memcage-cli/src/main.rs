@@ -1,49 +1,53 @@
 //! `memcage` command-line interface.
 
-use clap::{Parser, Subcommand};
+mod args;
+mod housekeeping;
+mod job;
+mod launch;
+mod limits;
+mod run;
+mod signals;
+mod terminal;
+mod units;
 
-/// Run commands in a sandbox with enforced memory limits.
-#[derive(Debug, Parser)]
-#[command(name = "memcage", version)]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
-}
+use std::process::ExitCode;
 
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Run a command inside a sandbox.
-    Run,
-    /// Apply a memory cap to a process group.
-    Cap,
-    /// List active leases.
-    Ps,
-    /// Reap orphaned leases and trim shared caches.
-    Gc,
-}
+use clap::Parser;
+use memcage_core::Result;
 
-fn main() {
-    match Cli::parse().command {
-        Command::Run | Command::Cap | Command::Ps | Command::Gc => {
-            println!("not yet implemented");
-        }
+use args::{Cli, Command};
+
+/// Exit status when `memcage` itself fails. The statuses 126 and 127 mean that
+/// the command could not be executed or was not found, as in a shell.
+const EXIT_FAILURE: u8 = 125;
+const EXIT_NOT_EXECUTABLE: u8 = 126;
+const EXIT_NOT_FOUND: u8 = 127;
+
+fn main() -> ExitCode {
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next().is_some_and(|first| first == launch::NAME) {
+        return ExitCode::from(launch::main(arguments));
     }
+    let result = match Cli::parse().command {
+        Command::Run(args) => run::run(args),
+        Command::Cap(args) => run::cap(args),
+        Command::Ps => housekeeping::ps(),
+        Command::Kill(args) => housekeeping::kill(&args),
+        Command::Gc(args) => housekeeping::gc(&args),
+    };
+    ExitCode::from(result.unwrap_or_else(|error| {
+        eprintln!("memcage: {error}");
+        EXIT_FAILURE
+    }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::CommandFactory;
+/// Writes `text` to standard output. A reader that has gone away, as in
+/// `memcage ps | head`, is not an error.
+fn print(text: &str) -> Result<()> {
+    use std::io::Write;
 
-    #[test]
-    fn cli_definition_is_valid() {
-        Cli::command().debug_assert();
-    }
-
-    #[test]
-    fn parses_every_subcommand() {
-        for name in ["run", "cap", "ps", "gc"] {
-            assert!(Cli::try_parse_from(["memcage", name]).is_ok(), "{name}");
-        }
+    match std::io::stdout().write_all(text.as_bytes()) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => Err(error.into()),
+        _ => Ok(()),
     }
 }

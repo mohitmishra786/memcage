@@ -43,9 +43,19 @@ cargo check --workspace
 cargo test --workspace
 ```
 
-From Linux, also check the macOS code paths:
+From Linux, also lint the macOS code paths. The script supplies a stand-in C
+compiler, because the bundled SQLite source otherwise needs the macOS SDK.
 
 ```sh
 rustup target add aarch64-apple-darwin
-cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+scripts/clippy-macos.sh
 ```
+
+Tests marked `#[cfg(target_os = "macos")]` run in CI on `macos-26` and
+`macos-15`, for pull requests and for pushes to `main` and `feat/**`.
+
+## Compatibility
+
+Dependents import the types of `memcage-core`. Do not add fields, variants, or
+required trait methods to them; `crates/memcage-core/tests/public_api.rs` must
+keep compiling unchanged. New options belong in new types.

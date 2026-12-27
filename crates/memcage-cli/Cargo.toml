@@ -20,6 +20,10 @@ memcage-seatbelt.workspace = true
 memcage-microvm.workspace = true
 memcage-cache.workspace = true
 clap.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

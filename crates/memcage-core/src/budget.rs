@@ -29,6 +29,24 @@ impl MachineProfile {
             Self::Custom { total_mb } => total_mb,
         }
     }
+
+    /// Selects the profile for a machine with `total_mb` MiB of memory.
+    #[must_use]
+    pub const fn from_total_mb(total_mb: u64) -> Self {
+        match total_mb {
+            8_192 => Self::Ram8Gb,
+            16_384 => Self::Ram16Gb,
+            32_768 => Self::Ram32Gb,
+            _ => Self::Custom { total_mb },
+        }
+    }
+
+    /// Budget used when the caller sets no limits: a hard limit of half the
+    /// physical memory, a soft limit at 80 % of that, and 30 idle minutes.
+    #[must_use]
+    pub const fn default_budget(self) -> MemoryBudget {
+        MemoryBudget::with_hard_limit(self.total_mb() / 2, 30 * 60)
+    }
 }
 
 /// Memory and idle-time limits applied to one lease.
@@ -38,11 +56,22 @@ pub struct MemoryBudget {
     pub soft_limit_mb: u64,
     /// Footprint in MiB at which the process group is terminated.
     pub hard_limit_mb: u64,
-    /// Seconds a lease may stay idle before it is reaped.
+    /// Seconds a lease may stay idle before it is reaped; zero disables this.
     pub idle_ttl_secs: u64,
 }
 
 impl MemoryBudget {
+    /// Creates a budget whose soft limit is 80 % of `hard_limit_mb`.
+    #[must_use]
+    pub const fn with_hard_limit(hard_limit_mb: u64, idle_ttl_secs: u64) -> Self {
+        let fifth = hard_limit_mb / 5;
+        Self {
+            soft_limit_mb: hard_limit_mb - fifth,
+            hard_limit_mb,
+            idle_ttl_secs,
+        }
+    }
+
     /// Checks that the limits are non-zero, ordered, and fit on `machine`.
     ///
     /// # Errors
@@ -111,6 +140,17 @@ mod tests {
             MachineProfile::Custom { total_mb: 24_576 }.total_mb(),
             24_576
         );
+    }
+
+    #[test]
+    fn default_budgets_are_valid_on_their_machine() {
+        for total_mb in [8_192, 16_384, 32_768, 49_152] {
+            let machine = MachineProfile::from_total_mb(total_mb);
+            assert_eq!(machine.total_mb(), total_mb);
+            machine.default_budget().validate(machine).unwrap();
+        }
+        let default = MachineProfile::Ram16Gb.default_budget();
+        assert_eq!((default.soft_limit_mb, default.hard_limit_mb), (6554, 8192));
     }
 
     #[test]
