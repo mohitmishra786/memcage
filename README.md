@@ -8,9 +8,9 @@ memory budget, so that a runaway process is stopped before it freezes the
 machine. It is meant to replace a permanently running container VM for local
 development work.
 
-> **Status:** early. Both tiers, the watchdog, and the caches work and are tested
-> on macOS 15 and 26. Tier 1 is tested against a stand-in for `msb`, not against
-> a real virtual machine.
+> **Status:** early. Tier 0, the watchdog, the leases, and the caches are tested on
+> macOS 15 and 26. Tier 1 is implemented, but only tested against a stand-in for
+> `msb`, not yet with a real virtual machine.
 
 ## Usage
 
