@@ -250,6 +250,7 @@ name = "memcage-seatbelt"
 version = "0.0.1"
 dependencies = [
  "memcage-core",
+ "tempfile",
 ]
 
 [[package]]

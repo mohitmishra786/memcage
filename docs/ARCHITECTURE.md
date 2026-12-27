@@ -29,14 +29,31 @@ not depend on each other, on leases, or on the watchdog; the CLI composes them.
 
 ## Tier 0: Seatbelt
 
-A `SandboxSpec` is compiled to a deny-by-default Seatbelt policy that grants only
-the listed read-only and read-write directory trees. The child applies the policy
-to itself before executing the command, and every descendant inherits it.
+A `SandboxSpec` is compiled to a deny-by-default Seatbelt policy. The last
+matching rule decides, so a policy goes from general to specific:
+
+1. Deny everything, then grant what every program needs: system trees, terminals,
+   and a short list of system services.
+2. Deny the home directory.
+3. Grant the listed trees. When two are nested, the inner one decides.
+4. Deny `~/.ssh`, `~/.aws`, `~/.gnupg`, and `~/Library/Keychains`. Nothing can
+   override this step, not even a grant of the whole home directory.
+
+| Profile | Default network | Temporary files |
+| --- | --- | --- |
+| `workspace` | none | `/private/tmp` and `$TMPDIR` |
+| `build` | loopback | `/private/tmp` and `$TMPDIR` |
+| `gui-tier4` | loopback | a private directory, deleted afterwards |
 
 Policy compilation is pure string generation and is tested on every platform.
 Paths are escaped, and relative or malformed paths are rejected, so that a path
-can never inject policy rules. Seatbelt matches resolved paths, so symlinks must
-be resolved before compilation.
+can never inject policy rules. Seatbelt matches resolved paths, so symlinks are
+resolved first, and `/var`, `/tmp`, and `/etc` are rewritten to `/private`.
+
+`sandbox_init` allocates memory, which is not allowed between `fork` and `exec`
+in a process with several threads. The CLI therefore starts itself again as a
+small single-threaded helper that applies the policy and then executes the
+command. Every descendant inherits the policy, and none can remove it.
 
 Tier 0 adds no memory overhead, but the command shares the host kernel.
 
@@ -56,15 +73,22 @@ that uses no additional space until files are modified.
 A lease ties a process group to a budget and a persisted record.
 
 - **Process groups.** `setpgid` puts a command and its descendants in one group,
-  so one signal reaches all of them. A process that moves itself to another
-  group escapes this mechanism.
+  so one signal reaches all of them. A process that moves to another group is
+  still followed through its parent and start time. A process that moves *and*
+  loses its parent between two samples of the process table is missed, because
+  macOS offers unprivileged programs nothing that closes this window.
+- **Termination.** `SIGTERM`, a grace period of 100 ms unless configured, then
+  `SIGKILL`. With the default, no process is left after 200 ms.
 - **RAII ownership.** The supervising process owns the lease, and dropping it
-  terminates the group.
+  terminates the group. The group leader is not reaped before the group is gone,
+  so that the group ID cannot be reused in between.
 - **Persistence.** Destructors do not run after `SIGKILL` or a power loss, so
-  leases are also recorded in SQLite. Each start sweeps records whose owner is
-  gone. Because process IDs are reused, the sweep must confirm a process's
-  identity before signalling it.
-- **Idle TTL.** A lease left idle for longer than its TTL is reaped.
+  leases are also recorded in SQLite, in a directory only its owner can read.
+  Each start sweeps records whose supervisor is gone. Process IDs are reused, so
+  the sweep signals a group only when the boot matches and a recorded member is
+  still alive with the same start time. Other groups are reported, not signalled.
+- **Idle TTL.** A lease is idle while its processes use no CPU time at all. After
+  its TTL it is reaped.
 
 ```text
 Active ⇄ Idle

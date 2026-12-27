@@ -11,5 +11,8 @@ repository.workspace = true
 [dependencies]
 memcage-core.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
