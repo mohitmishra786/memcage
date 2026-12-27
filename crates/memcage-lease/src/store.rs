@@ -1,6 +1,7 @@
 //! Lease persistence.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -139,45 +140,58 @@ impl StateDir {
         SqliteStore::open(&self.root.join("leases.db"))
     }
 
-    /// Creates the scratch directory of a lease, which is deleted with it.
+    /// Creates the scratch directory of a lease. It is deleted when the returned
+    /// value is dropped, or by [`StateDir::sweep_scratch`] after a crash.
     ///
     /// # Errors
     ///
     /// Returns an error when the ID is malformed or the directory cannot be
     /// created.
-    pub fn create_scratch(&self, lease_id: &str) -> Result<PathBuf> {
+    pub fn create_scratch(&self, lease_id: &str) -> Result<Scratch> {
         let path = self.scratch_path(lease_id)?;
         private_dir(&self.root.join("scratch"))?;
         private_dir(&path)?;
-        Ok(path)
+        let lock = File::open(&path)?;
+        lock.lock_shared()?;
+        Ok(Scratch { path, _lock: lock })
     }
 
-    /// Deletes the scratch directory of a lease, if it exists.
+    /// Deletes scratch directories whose supervisor is gone and that belong to
+    /// none of the leases in `keep`. Returns their lease IDs. With `dry_run`,
+    /// only reports what it would delete.
     ///
     /// # Errors
     ///
-    /// Returns an error when the ID is malformed or the directory cannot be
-    /// deleted.
-    pub fn remove_scratch(&self, lease_id: &str) -> Result<()> {
-        let path = self.scratch_path(lease_id)?;
-        remove_tree(&path)
-    }
-
-    /// Lease IDs that have a scratch directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the directory cannot be read.
-    pub fn scratch_ids(&self) -> Result<Vec<String>> {
+    /// Returns an error when a directory cannot be read or deleted.
+    pub fn sweep_scratch(&self, keep: &[String], dry_run: bool) -> Result<Vec<String>> {
         let entries = match fs::read_dir(self.root.join("scratch")) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
-        Ok(entries
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .filter(|name| is_valid_lease_id(name))
-            .collect())
+        let mut swept = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Ok(id) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !is_valid_lease_id(&id) || keep.contains(&id) {
+                continue;
+            }
+            // The supervisor holds a shared lock, which ends with its process.
+            let Ok(directory) = File::open(entry.path()) else {
+                continue;
+            };
+            if directory.try_lock().is_err() {
+                continue;
+            }
+            if !dry_run {
+                remove_tree(&entry.path())?;
+            }
+            swept.push(id);
+        }
+        swept.sort_unstable();
+        Ok(swept)
     }
 
     fn scratch_path(&self, lease_id: &str) -> Result<PathBuf> {
@@ -189,14 +203,47 @@ impl StateDir {
     }
 }
 
+/// Private directory that exists as long as its lease.
+#[derive(Debug)]
+pub struct Scratch {
+    path: PathBuf,
+    _lock: File,
+}
+
+impl Scratch {
+    /// Location of the directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Creates a private subdirectory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when it cannot be created.
+    pub fn subdirectory(&self, name: &str) -> Result<PathBuf> {
+        let path = self.path.join(name);
+        private_dir(&path)?;
+        Ok(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // What cannot be deleted now is deleted by the next sweep.
+        let _ = remove_tree(&self.path);
+    }
+}
+
 /// Deletes a directory tree that may contain read-only directories.
 fn remove_tree(path: &Path) -> Result<()> {
     match fs::remove_dir_all(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             make_writable(path)?;
             Ok(fs::remove_dir_all(path)?)
         }
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     }
 }
@@ -691,21 +738,34 @@ mod tests {
     }
 
     #[test]
-    fn scratch_directories_are_removed_even_when_read_only() {
+    fn scratch_directories_end_with_their_lease() {
         let parent = tempfile::tempdir().unwrap();
         let state = StateDir::open(parent.path().join("state")).unwrap();
-        assert!(state.scratch_ids().unwrap().is_empty());
-        let id = "0123456789ab";
-        let scratch = state.create_scratch(id).unwrap();
-        fs::create_dir(scratch.join("sealed")).unwrap();
-        fs::write(scratch.join("sealed/file"), "x").unwrap();
-        fs::set_permissions(scratch.join("sealed"), fs::Permissions::from_mode(0o500)).unwrap();
-        assert_eq!(state.scratch_ids().unwrap(), [id]);
-
-        state.remove_scratch(id).unwrap();
-        state.remove_scratch(id).unwrap();
-        assert!(!scratch.exists());
+        assert!(state.sweep_scratch(&[], false).unwrap().is_empty());
         assert!(state.create_scratch("../escape").is_err());
-        assert!(state.remove_scratch("..").is_err());
+
+        let ids = ["0123456789ab", "0123456789ac", "0123456789ad"].map(str::to_owned);
+        let used = state.create_scratch(&ids[0]).unwrap();
+        // The other two were left behind by supervisors that crashed.
+        for id in &ids[1..] {
+            let path = parent.path().join("state/scratch").join(id).join("sealed");
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("file"), "x").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        // One of them still has processes that a lease record describes.
+        let keep = &ids[1..2];
+        for dry_run in [true, false] {
+            assert_eq!(state.sweep_scratch(keep, dry_run).unwrap(), ids[2..]);
+        }
+        assert_eq!(state.sweep_scratch(keep, false).unwrap(), [""; 0]);
+        assert!(used.path().exists());
+
+        let sealed = used.subdirectory("sealed").unwrap();
+        fs::write(sealed.join("file"), "x").unwrap();
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o500)).unwrap();
+        let path = used.path().to_owned();
+        drop(used);
+        assert!(!path.exists());
     }
 }

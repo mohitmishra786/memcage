@@ -319,7 +319,7 @@ mod tests {
     fn entries_of_a_running_command_are_kept() {
         let caches = Caches::new();
         let workspace = Path::new("/work/app");
-        let lease = caches.root.acquire(workspace).unwrap();
+        let lease = caches.root.acquire(workspace, None).unwrap();
         let own = format!("cargo-target/{}", crate::mount::workspace_key(workspace));
         for name in [&own, "uv", "app-bundles/x", "cargo-target/other"] {
             caches.fill(name);

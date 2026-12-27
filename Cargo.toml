@@ -28,9 +28,3 @@ thiserror = "2"
 [workspace.lints.rust]
 missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "deny"
-
-# The scaffold declares dependencies that later work will use. Remove these two
-# entries once every crate has a real implementation.
-[workspace.lints.cargo]
-unused_dependencies = "allow"
-unused_workspace_dependencies = "allow"

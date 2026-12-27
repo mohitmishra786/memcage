@@ -167,6 +167,18 @@ impl PolicyOptions {
         self.home = Some(home);
         Ok(self)
     }
+
+    /// Every tree that stays inaccessible whatever else is granted: the listed
+    /// ones, and the directories in the home directory that hold credentials.
+    #[must_use]
+    pub fn always_denied(&self) -> BTreeSet<PathBuf> {
+        let home = self.home.as_deref().map(redirect_private);
+        let credentials = home
+            .iter()
+            .flat_map(|home| SENSITIVE.map(|name| home.join(name)));
+        let listed = self.denied_paths.iter().map(|path| redirect_private(path));
+        listed.chain(credentials).collect()
+    }
 }
 
 /// Compiles `spec` with the `workspace` profile and no network access.
@@ -222,15 +234,9 @@ pub fn compile_with(spec: &SandboxSpec, options: &PolicyOptions) -> Result<Strin
         }
     }
 
-    let home = options.home.as_deref().map(redirect_private);
-    let mut denied: BTreeSet<PathBuf> = options
-        .denied_paths
-        .iter()
-        .map(|path| redirect_private(path))
-        .collect();
-    if let Some(home) = &home {
-        deny(&mut policy, home)?;
-        denied.extend(SENSITIVE.map(|name| home.join(name)));
+    let denied = options.always_denied();
+    if let Some(home) = &options.home {
+        deny(&mut policy, &redirect_private(home))?;
     }
 
     let mut grants = granted_paths(spec, options.profile);

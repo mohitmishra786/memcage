@@ -216,7 +216,9 @@ impl<C: Collector> Supervisor<C> {
                 .wakes
                 .recv_timeout(next.saturating_duration_since(Instant::now()))
             {
-                Ok(Wake::LeaderExited) => break EndReason::Exited,
+                // Checked, because the notice also comes if waiting fails.
+                Ok(Wake::LeaderExited) if self.has_exited()? => break EndReason::Exited,
+                Ok(Wake::LeaderExited) => {}
                 Ok(Wake::Stop(signal)) => break EndReason::Requested(signal),
                 // The channel stays connected through `self.sender`.
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
@@ -231,12 +233,14 @@ impl<C: Collector> Supervisor<C> {
         store: &mut dyn LeaseStore,
         on_suspend: SuspendHook<'_>,
     ) -> Result<Option<EndReason>> {
-        // A group that the engine suspended is supposed to be stopped.
-        if self.engine.suspended().is_none()
-            && let Some(LeaderEvent::Suspended(signal)) = self.lease.poll_leader()?
-        {
-            on_suspend(&mut self.lease, signal)?;
-            self.idle.reset();
+        match self.lease.poll_leader()? {
+            Some(LeaderEvent::Exited) => return Ok(Some(EndReason::Exited)),
+            // A group that the engine suspended is supposed to be stopped.
+            Some(LeaderEvent::Suspended(signal)) if self.engine.suspended().is_none() => {
+                on_suspend(&mut self.lease, signal)?;
+                self.idle.reset();
+            }
+            _ => {}
         }
         if self.lease.observe()? {
             self.persist(store);
@@ -260,6 +264,10 @@ impl<C: Collector> Supervisor<C> {
             Some(Action::Terminate(cause)) => return Ok(Some(EndReason::Enforced(cause))),
         }
         Ok(None)
+    }
+
+    fn has_exited(&self) -> Result<bool> {
+        Ok(self.lease.poll_leader()? == Some(LeaderEvent::Exited))
     }
 
     /// Reloads the budget and measures idleness.

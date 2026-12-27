@@ -152,13 +152,18 @@ impl CacheRoot {
     /// Prepares the caches for a command that works on `workspace`, and marks
     /// them as in use until the returned value is dropped.
     ///
+    /// Commands that run in a virtual machine pass a `guest_root`, which is
+    /// where the caches appear in the guest. They get a target directory of
+    /// their own, because Cargo would otherwise rebuild everything each time the
+    /// host and the guest take turns.
+    ///
     /// Waits while a sweep evicts one of them, which takes no longer than a
     /// rename.
     ///
     /// # Errors
     ///
     /// Returns an error when a directory or lock file cannot be created.
-    pub fn acquire(&self, workspace: &Path) -> Result<CacheLease> {
+    pub fn acquire(&self, workspace: &Path, guest_root: Option<&Path>) -> Result<CacheLease> {
         let mut mounts = Vec::with_capacity(CacheKind::ALL.len());
         let mut locks = Vec::with_capacity(CacheKind::ALL.len());
         for kind in CacheKind::ALL {
@@ -166,7 +171,11 @@ impl CacheRoot {
             // Which application bundles a command uses is unknown, so all of
             // them share one lock, like the caches that are evicted as a whole.
             if kind == CacheKind::CargoTarget {
-                entry.push(workspace_key(workspace));
+                let mut key = workspace_key(workspace);
+                if guest_root.is_some() {
+                    key.push_str("-guest");
+                }
+                entry.push(key);
             }
             let lock = self.lock_file(&entry)?;
             lock.lock_shared()?;
@@ -175,7 +184,8 @@ impl CacheRoot {
             private_dir(&host_path)?;
             mounts.push(CacheMount {
                 kind,
-                sandbox_path: host_path.clone(),
+                sandbox_path: guest_root
+                    .map_or_else(|| host_path.clone(), |root| root.join(kind.directory())),
                 host_path,
             });
         }
@@ -225,7 +235,7 @@ pub struct CacheLease {
 }
 
 impl CacheLease {
-    /// The prepared caches. They have the same path on both sides.
+    /// The prepared caches. Without a guest, both of their paths are the same.
     #[must_use]
     pub fn mounts(&self) -> &[CacheMount] {
         &self.mounts
@@ -282,7 +292,7 @@ mod tests {
     fn tools_are_pointed_at_the_shared_caches() {
         let directory = tempfile::tempdir().unwrap();
         let root = CacheRoot::open(&directory.path().join("cache")).unwrap();
-        let lease = root.acquire(Path::new("/x/app")).unwrap();
+        let lease = root.acquire(Path::new("/x/app"), None).unwrap();
         let environment: Vec<_> = lease
             .mounts()
             .iter()
@@ -303,6 +313,22 @@ mod tests {
     }
 
     #[test]
+    fn guests_get_other_paths_and_their_own_target_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CacheRoot::open(directory.path()).unwrap();
+        let host = root.acquire(Path::new("/app"), None).unwrap();
+        let guest_root = Some(Path::new("/caches"));
+        let guest = root.acquire(Path::new("/app"), guest_root).unwrap();
+        for (host, guest) in host.mounts().iter().zip(guest.mounts()) {
+            assert_eq!(host.host_path, host.sandbox_path);
+            let expected = Path::new("/caches").join(guest.kind.directory());
+            assert_eq!(guest.sandbox_path, expected);
+            let shared = host.kind != CacheKind::CargoTarget;
+            assert_eq!(host.host_path == guest.host_path, shared);
+        }
+    }
+
+    #[test]
     fn a_relative_root_is_rejected() {
         assert!(matches!(
             CacheRoot::open(Path::new("cache")),
@@ -316,8 +342,8 @@ mod tests {
         let root = CacheRoot::open(directory.path()).unwrap();
         let entry = Path::new("cargo-target").join(workspace_key(Path::new("/app")));
         let is_free = |entry: &Path| root.try_lock(entry).unwrap().is_some();
-        let first = root.acquire(Path::new("/app")).unwrap();
-        let second = root.acquire(Path::new("/app")).unwrap();
+        let first = root.acquire(Path::new("/app"), None).unwrap();
+        let second = root.acquire(Path::new("/app"), None).unwrap();
         drop(first);
         for used in [&entry, Path::new("uv"), Path::new("app-bundles")] {
             assert!(!is_free(used), "{}", used.display());

@@ -1,8 +1,7 @@
 # Architecture
 
 `memcage` runs a command in a sandbox, supervises its memory use, and cleans up
-after it. This document describes the target design. Most of the system-facing
-parts are currently stubs; the crate documentation states what exists.
+after it. This document describes how, and where the limits of the design are.
 
 ## Crate dependencies
 
@@ -20,12 +19,21 @@ not depend on each other, on leases, or on the watchdog; the CLI composes them.
 
 ## Lifecycle of a command
 
-1. The CLI builds a `SandboxSpec`: tier, command, paths, and `MemoryBudget`.
-2. The budget is validated against the machine's physical memory.
-3. The selected tier starts the command in a new process group.
-4. A lease recording the process group is persisted.
-5. The watchdog samples the group until it exits or reaches a limit.
-6. The process group is terminated if still running, and the lease released.
+1. Leases of supervisors that crashed are swept.
+2. The budget comes from the command line, saved defaults, or the size of the
+   physical memory, in this order, and is validated against that size.
+3. The shared caches are locked, and the workspace is cloned if requested.
+4. The CLI builds a `SandboxSpec`, and the selected tier starts the command in a
+   new process group. The group gets the terminal, so Ctrl-C and Ctrl-Z reach the
+   command and not `memcage`.
+5. A lease recording the process group is persisted.
+6. The watchdog samples the group until its leader exits or a limit is reached.
+7. Every process that is left is terminated. The lease record, the scratch
+   directory, and the clone are deleted.
+
+`memcage` returns the exit status of the command. It returns 125 when it fails
+itself, 126 when the command cannot be executed, and 127 when it is not found.
+`memcage cap` follows the same steps without a sandbox, caches, and clone.
 
 ## Tier 0: Seatbelt
 
@@ -37,13 +45,17 @@ matching rule decides, so a policy goes from general to specific:
 2. Deny the home directory.
 3. Grant the listed trees. When two are nested, the inner one decides.
 4. Deny `~/.ssh`, `~/.aws`, `~/.gnupg`, and `~/Library/Keychains`. Nothing can
-   override this step, not even a grant of the whole home directory.
+   override this step, not even a grant of the whole home directory. The lease
+   database is denied as well, because its contents decide what gets killed.
 
 | Profile | Default network | Temporary files |
 | --- | --- | --- |
 | `workspace` | none | `/private/tmp` and `$TMPDIR` |
 | `build` | loopback | `/private/tmp` and `$TMPDIR` |
 | `gui-tier4` | loopback | a private directory, deleted afterwards |
+
+`gui-tier4` also has a private directory for application data, which commands
+find in `$MEMCAGE_PROFILE_DIR`.
 
 **Limit of the loopback mode.** Outgoing connections, and datagrams in both
 directions, cannot leave the machine. TCP listeners are different. A policy can
@@ -72,14 +84,40 @@ Tier 0 adds no memory overhead, but the command shares the host kernel.
 
 ## Tier 1: microVMs
 
-Commands that need a Linux userland or a separate kernel run in a microVM using
-`libkrun`, embedded as a library on top of `Hypervisor.framework`. The VM lives
-only as long as the command.
+Commands that need a Linux userland or a separate kernel run in a microVM on
+`Hypervisor.framework`. `memcage` does not contain a hypervisor. It runs `msb`,
+the command of microsandbox, which embeds `libkrun`. That keeps a C toolchain out
+of the build, and `MicroVmBackend` is the place for another backend.
 
-Workspaces are created with APFS `clonefile`, which makes a copy-on-write clone
-that uses no additional space until files are modified.
+- **No daemon.** `msb run` stays in the foreground, and the machine is its child.
+  Both belong to the lease and end with it.
+- **Memory.** The hard limit is the most memory the guest can have
+  (`--max-memory`). It also starts with that much, unless `--initial-mem` is
+  lower. The watchdog compares the footprint of the hypervisor with the limit of
+  the guest plus 512 MiB for the hypervisor itself. `memcage cap --lease` changes
+  only the limit of the watchdog, not the size of a running guest.
+- **Freed memory.** The guest reports free pages, and `libkrun` returns them to
+  the host with `MADV_FREE`. This is part of the runtime of `msb`, which has no
+  option for it, so `memcage` neither configures nor verifies it.
+- **Files.** The workspace, allowed paths, and shared caches are mounted with
+  virtiofs. A guest sees a mounted directory as a whole, so a directory that
+  contains credentials is refused instead of being mounted.
+- **Network.** None, unless `--net allow` is given. The guest has a loopback
+  interface of its own in any case.
 
-`libkrun` is not linked yet. The `MicroVmBackend` trait marks where it goes.
+CI checks the command line that `msb` receives with a stand-in. Its runners have
+no nested virtualisation, so booting a real machine is a manual test.
+
+## Workspace clones
+
+With `--clone`, the command works on a copy-on-write clone, which is deleted with
+the lease. `clonefile` clones a tree in one call, and the clone uses no space
+until files change. A file system that cannot clone, or a clone on another
+volume, needs an ordinary copy, and `memcage` says so.
+
+Clones and private directories are in the scratch directory of the lease. The
+supervisor holds a file lock on it. After a crash the lock is gone, and
+`memcage gc` deletes the directory.
 
 ## Leases
 

@@ -213,12 +213,14 @@ name = "memcage-cli"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "libc",
  "memcage-cache",
  "memcage-core",
  "memcage-lease",
  "memcage-microvm",
  "memcage-seatbelt",
  "memcage-watchdog",
+ "tempfile",
 ]
 
 [[package]]
@@ -243,7 +245,9 @@ dependencies = [
 name = "memcage-microvm"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "memcage-core",
+ "tempfile",
 ]
 
 [[package]]
