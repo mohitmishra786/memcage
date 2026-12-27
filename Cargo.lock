@@ -202,7 +202,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "memcage-cache"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "memcage-core",
  "tempfile",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "memcage-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "memcage-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "memcage-lease"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "memcage-core",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "memcage-microvm"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "memcage-core",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "memcage-seatbelt"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "memcage-core",
  "tempfile",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "memcage-watchdog"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "memcage-core",
