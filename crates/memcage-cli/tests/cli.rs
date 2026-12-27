@@ -274,6 +274,7 @@ mod macos {
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::fs::PermissionsExt;
     use std::process::Child;
+    use std::sync::mpsc::{Receiver, channel};
     use std::time::Instant;
 
     fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
@@ -622,7 +623,23 @@ mod macos {
     struct Session {
         child: Child,
         terminal: File,
+        output: Receiver<String>,
         screen: String,
+    }
+
+    /// Reads until the end in another thread, so that a test need not wait forever.
+    fn read_in_background(mut file: File) -> Receiver<String> {
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let mut buffer = [0; 256];
+            while let Ok(length @ 1..) = file.read(&mut buffer) {
+                let text = String::from_utf8_lossy(&buffer[..length]);
+                if sender.send(text.into_owned()).is_err() {
+                    break;
+                }
+            }
+        });
+        receiver
     }
 
     impl Session {
@@ -651,9 +668,11 @@ mod macos {
                     }
                     Ok(())
                 });
+                let terminal = File::from_raw_fd(main);
                 Self {
                     child: command.spawn().unwrap(),
-                    terminal: File::from_raw_fd(main),
+                    output: read_in_background(terminal.try_clone().unwrap()),
+                    terminal,
                     screen: String::new(),
                 }
             }
@@ -661,11 +680,10 @@ mod macos {
 
         fn wait_for_text(&mut self, text: &str) {
             while !self.screen.contains(text) {
-                let mut buffer = [0; 256];
-                let length = self.terminal.read(&mut buffer).unwrap_or(0);
-                assert!(length > 0, "no {text:?} in {:?}", self.screen);
-                let new = String::from_utf8_lossy(&buffer[..length]);
-                self.screen.push_str(&new);
+                match self.output.recv_timeout(Duration::from_secs(20)) {
+                    Ok(new) => self.screen.push_str(&new),
+                    Err(error) => panic!("no {text:?} in {:?}: {error}", self.screen),
+                }
             }
         }
 
@@ -731,9 +749,11 @@ mod macos {
     /// shell that uses `vfork` cannot be suspended while it starts one in the
     /// foreground.
     fn job_control(world: &World, command: &str, rest: &str) -> Session {
-        let script = format!("set -m\n{MEMCAGE} cap -- /bin/sh -c '{command}'\n{rest}");
+        let script = format!("{MEMCAGE} cap -- /bin/sh -c '{command}'\n{rest}");
         let mut shell = world.program("/bin/bash");
-        shell.args(["-c", &script]);
+        // Version 3.2, which macOS has, ignores suspended jobs unless it is
+        // interactive.
+        shell.args(["--norc", "--noprofile", "-i", "-c", &script]);
         Session::start(shell)
     }
 
