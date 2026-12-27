@@ -53,6 +53,8 @@ memcage gc --max-bytes 5g
 - With `--net localhost`, a server that listens on `0.0.0.0` is reachable from
   other machines. macOS has no rule that prevents this; `--net deny` refuses all
   servers. See [Tier 0](docs/ARCHITECTURE.md#tier-0-seatbelt).
+- `git` stops if it finds a `~/.gitconfig` that it cannot read. Pass
+  `--allow-read ~/.gitconfig` to commands that use it.
 - `~/.ssh`, `~/.aws`, `~/.gnupg`, and `~/Library/Keychains` stay hidden, whatever
   is allowed. Other secrets, such as `~/.cargo/credentials.toml`, are visible if a
   directory that contains them is allowed.

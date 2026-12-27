@@ -59,10 +59,7 @@ impl Terminal {
     pub fn take_back(&self) {
         let device = self.device.as_raw_fd();
         set_foreground(device, self.own_group);
-        if let Some(settings) = &self.settings {
-            // SAFETY: `settings` is valid.
-            unsafe { libc::tcsetattr(device, libc::TCSADRAIN, settings) };
-        }
+        write_settings(device, self.settings.as_ref());
     }
 
     /// Suspends this program after the command was suspended, so that the shell
@@ -77,10 +74,7 @@ impl Terminal {
         // Execution continues here after `fg` or `bg`.
         // SAFETY: `tcgetpgrp` has no memory-safety preconditions.
         if unsafe { libc::tcgetpgrp(device) } == self.own_group {
-            if let Some(settings) = &settings {
-                // SAFETY: `settings` is valid.
-                unsafe { libc::tcsetattr(device, libc::TCSADRAIN, settings) };
-            }
+            write_settings(device, settings.as_ref());
             set_foreground(device, lease.handle().pgid);
         }
         lease.signal(libc::SIGCONT)
@@ -97,6 +91,15 @@ fn read_settings(device: RawFd) -> Option<libc::termios> {
     let mut settings = MaybeUninit::uninit();
     // SAFETY: `settings` is valid for writes, and filled if the call succeeds.
     unsafe { (libc::tcgetattr(device, settings.as_mut_ptr()) == 0).then(|| settings.assume_init()) }
+}
+
+/// Applies settings at once. Waiting for pending output first, which is the usual
+/// choice, would block while the terminal is paused or nobody reads from it.
+fn write_settings(device: RawFd, settings: Option<&libc::termios>) {
+    if let Some(settings) = settings {
+        // SAFETY: `settings` is valid.
+        unsafe { libc::tcsetattr(device, libc::TCSANOW, settings) };
+    }
 }
 
 /// Changes the foreground group. The kernel would suspend a background process

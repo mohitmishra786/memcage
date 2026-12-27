@@ -383,7 +383,7 @@ mod macos {
         let world = World::new();
         let mut child = world
             .command(&["cap", "--mem", "100m", "--on-hard-limit", "stop", "--"])
-            .args(["/usr/bin/perl", "-e", ALLOCATE, "200", "0"])
+            .args(["/usr/bin/perl", "-e", ALLOCATE, "200", "2"])
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
