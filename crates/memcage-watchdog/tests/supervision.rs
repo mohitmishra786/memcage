@@ -226,8 +226,8 @@ fn a_stopped_group_continues_after_its_budget_was_raised() {
             .unwrap();
     });
     let outcome = case.finish(supervisor);
-    raise.join().unwrap();
     assert_eq!(outcome.reason, EndReason::Exited);
+    raise.join().unwrap();
     assert_eq!(shell_exit_code(outcome.status), 5);
     assert_eq!(outcome.budget.hard_limit_mb, 400);
     assert_eq!(case.log.lines(), ["soft", "hard 120"]);

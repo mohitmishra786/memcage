@@ -139,7 +139,15 @@ fn the_exit_of_the_leader_is_announced() {
     let (mut lease, tree) = spawn_tree("echo $$; sleep 60", 1);
     let notify = sender.clone();
     lease.on_exit(move || notify.send(1).unwrap()).unwrap();
+    // Being suspended is not an exit, neither here nor when polling.
+    assert_eq!(lease.poll_leader().unwrap(), None);
+    lease.signal(libc::SIGSTOP).unwrap();
     assert!(exited.recv_timeout(Duration::from_millis(50)).is_err());
+    let suspended = Some(LeaderEvent::Suspended(libc::SIGSTOP));
+    assert_eq!(lease.poll_leader().unwrap(), suspended);
+    lease.signal(libc::SIGCONT).unwrap();
+    assert!(exited.recv_timeout(Duration::from_millis(50)).is_err());
+    assert_eq!(lease.poll_leader().unwrap(), None);
     lease.signal(libc::SIGKILL).unwrap();
     assert_eq!(exited.recv_timeout(Duration::from_secs(5)), Ok(1));
     lease.terminate().unwrap();

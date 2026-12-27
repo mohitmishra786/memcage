@@ -132,10 +132,11 @@ impl Lease {
         }
         let id = self.leader.pid.unsigned_abs();
         // Looking for an exit must not reap the leader, see `observe`.
-        if wait_child(id, libc::WEXITED | libc::WNOWAIT)?.is_some() {
+        if has_exited(id)? {
             return Ok(Some(LeaderEvent::Exited));
         }
-        Ok(wait_child(id, libc::WSTOPPED)?.map(LeaderEvent::Suspended))
+        let stopped = wait_child(id, libc::WSTOPPED)?;
+        Ok(stopped.map(|(_, signal)| LeaderEvent::Suspended(signal)))
     }
 
     /// Calls `notify` from another thread as soon as the leader has exited, so
@@ -147,26 +148,11 @@ impl Lease {
     ///
     /// Returns an error when the thread cannot be started.
     pub fn on_exit(&self, notify: impl FnOnce() + Send + 'static) -> Result<()> {
-        let id = self.leader.pid.unsigned_abs();
+        let pid = self.leader.pid;
         std::thread::Builder::new()
             .name("memcage-wait".to_owned())
             .spawn(move || {
-                // SAFETY: an all-zero `siginfo_t` is valid.
-                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                // Leaves the leader unreaped, see `observe`. Any error except an
-                // interruption means that it was reaped meanwhile.
-                // SAFETY: `info` is valid for writes.
-                while unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        id,
-                        &raw mut info,
-                        libc::WEXITED | libc::WNOWAIT,
-                    )
-                } != 0
-                    && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-                {
-                }
+                exit::wait(pid);
                 notify();
             })?;
         Ok(())
@@ -282,13 +268,21 @@ fn started_child(pid: i32) -> Option<ProcessId> {
     }
     // The child already exited but is unreaped, so its ID cannot be reused. It
     // may have left descendants in its group.
-    let exited = wait_child(pid.unsigned_abs(), libc::WEXITED | libc::WNOWAIT);
-    matches!(exited, Ok(Some(_))).then_some(ProcessId { pid, started: 0 })
+    let exited = has_exited(pid.unsigned_abs());
+    matches!(exited, Ok(true)).then_some(ProcessId { pid, started: 0 })
 }
 
-/// Queries the state of a child without blocking. Returns the exit code or the
-/// signal number when it is in one of the requested states.
-fn wait_child(pid: u32, states: i32) -> Result<Option<i32>> {
+/// Reports whether a child has exited, without reaping it.
+fn has_exited(pid: u32) -> Result<bool> {
+    let state = wait_child(pid, libc::WEXITED | libc::WNOWAIT)?;
+    // macOS also returns a child that is only stopped.
+    Ok(state.is_some_and(|(code, _)| code != libc::CLD_STOPPED))
+}
+
+/// Queries the state of a child without blocking. When it is in one of the
+/// requested states, returns the kind of state change (`CLD_*`) and the exit
+/// code or signal number.
+fn wait_child(pid: u32, states: i32) -> Result<Option<(i32, i32)>> {
     // SAFETY: an all-zero `siginfo_t` is valid.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is valid for writes.
@@ -302,8 +296,71 @@ fn wait_child(pid: u32, states: i32) -> Result<Option<i32>> {
     }
     // SAFETY: `waitid` fills these fields, or leaves them zero if no state
     // matched.
-    let (pid, code) = unsafe { (info.si_pid(), info.si_status()) };
-    Ok((pid != 0).then_some(code))
+    let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+    Ok((pid != 0).then_some((info.si_code, status)))
+}
+
+/// Waits for the exit of a child without reaping it, so that its ID and its
+/// group ID stay reserved.
+#[cfg(target_os = "macos")]
+mod exit {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::ptr;
+
+    /// Returns once `pid` has exited or was reaped.
+    ///
+    /// `waitid` cannot do this on macOS: it also returns whenever the child is
+    /// stopped, again and again until the child continues.
+    pub fn wait(pid: i32) {
+        // SAFETY: `kqueue` has no preconditions.
+        let queue = unsafe { libc::kqueue() };
+        if queue < 0 {
+            return;
+        }
+        // SAFETY: the descriptor is new and owned by nobody else.
+        let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+        let change = libc::kevent {
+            ident: pid.unsigned_abs() as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: ptr::null_mut(),
+        };
+        let mut event = change;
+        // Registering fails when the process has already exited.
+        // SAFETY: both pointers are valid for one event.
+        while unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                &raw const change,
+                1,
+                &raw mut event,
+                1,
+                ptr::null(),
+            )
+        } < 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod exit {
+    use std::io;
+
+    /// Returns once `pid` has exited or was reaped.
+    pub fn wait(pid: i32) {
+        // SAFETY: an all-zero `siginfo_t` is valid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let options = libc::WEXITED | libc::WNOWAIT;
+        // Any error except an interruption means that it was reaped.
+        // SAFETY: `info` is valid for writes.
+        while unsafe { libc::waitid(libc::P_PID, pid.unsigned_abs(), &raw mut info, options) } != 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+    }
 }
 
 /// Converts an exit status to the code a shell would report.
