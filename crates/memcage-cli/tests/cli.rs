@@ -1,14 +1,20 @@
 //! Runs the `memcage` binary with private state and cache directories.
 
 use std::fs;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use memcage_core::MemoryBudget;
 use memcage_lease::process::{self, ProcessId};
 use memcage_lease::process_group::{DEFAULT_GRACE, Lease};
 use memcage_lease::state::LeaseState;
 use memcage_lease::store::{LeaseRecord, LeaseStore, StateDir};
+
+const MEMCAGE: &str = env!("CARGO_BIN_EXE_memcage");
 
 /// Home directory with a worktree, and everything `memcage` stores.
 struct World {
@@ -37,9 +43,14 @@ impl World {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_memcage"));
+        let mut command = self.program(MEMCAGE);
+        command.args(args);
         command
-            .args(args)
+    }
+
+    fn program(&self, path: &str) -> Command {
+        let mut command = Command::new(path);
+        command
             .current_dir(self.home("work"))
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -158,6 +169,57 @@ fn leases_are_listed_and_killed() {
 }
 
 #[test]
+fn a_group_without_a_recorded_process_is_not_killed() {
+    let world = World::new();
+    let lease = world.orphan();
+    let id = &lease.handle().lease_id;
+    let mut store = world.state().store().unwrap();
+    let mut record = store.get(id).unwrap().unwrap();
+    for member in &mut record.members {
+        member.started += 1;
+    }
+    // With a supervisor that is gone, and with one that is running.
+    for owner in [record.owner, process::current().unwrap()] {
+        record.owner = owner;
+        store.upsert(&record).unwrap();
+        let output = world.run(&["kill", id]);
+        assert_eq!(expect(&output, 1), "");
+        assert!(stderr(&output).contains("may belong to another program"));
+        assert!(process::is_alive(lease.leader()));
+        assert_eq!(store.get(id).unwrap().as_ref(), Some(&record));
+    }
+}
+
+#[test]
+fn a_command_starts_only_after_its_lease_was_recorded() {
+    let world = World::new();
+    for (recorded, code) in [(true, 3), (false, 125)] {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let mut helper = world.command(&["__launch", &reader.as_raw_fd().to_string(), ""]);
+        helper.args(["/bin/sh", "-c", "echo x > started; exit 3"]);
+        // SAFETY: `fcntl` is async-signal-safe.
+        unsafe {
+            helper.pre_exec(move || {
+                libc::fcntl(reader.as_raw_fd(), libc::F_SETFD, 0);
+                Ok(())
+            });
+        }
+        let mut child = helper.spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(!world.home("work/started").exists());
+        if recorded {
+            writer.write_all(&[1]).unwrap();
+        }
+        // This also happens when the supervisor is killed.
+        drop(writer);
+        assert_eq!(child.wait().unwrap().code(), Some(code));
+        assert_eq!(world.home("work/started").exists(), recorded);
+        let _ = fs::remove_file(world.home("work/started"));
+    }
+}
+
+#[test]
 fn garbage_is_collected_after_a_dry_run() {
     let world = World::new();
     let lease = world.orphan();
@@ -208,12 +270,11 @@ fn commands_are_not_run_without_supervision() {
 mod macos {
     use super::*;
     use std::fs::File;
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::process::CommandExt;
     use std::process::Child;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
         let start = Instant::now();
@@ -247,6 +308,13 @@ mod macos {
                 found.is_some()
             });
             found.unwrap()
+        }
+
+        fn wait_until_clean(&self) {
+            let store = self.state().store().unwrap();
+            wait_until("the lease does not end", || {
+                store.list().unwrap().is_empty()
+            });
         }
 
         /// Checks that nothing is left of a lease.
@@ -336,6 +404,16 @@ mod macos {
         let allow = directory.to_str().unwrap();
         let output = world.run(&["run", "--allow-read", allow, "--", tool.to_str().unwrap()]);
         assert_eq!(expect(&output, 0), "tool\n");
+
+        fs::write(&tool, "#!/no/such/interpreter\n").unwrap();
+        fs::write(world.home("bin/data"), "").unwrap();
+        let data = world.home("bin/data");
+        for (program, code) in [(&tool, 127), (&data, 126), (&directory, 126)] {
+            for start in [&["run", "--allow-read", allow, "--"][..], &["cap", "--"]] {
+                let output = world.run(&[start, &[program.to_str().unwrap()]].concat());
+                expect(&output, code);
+            }
+        }
         world.assert_clean();
     }
 
@@ -348,6 +426,19 @@ mod macos {
         let input = fs::read_to_string(world.home("work/input")).unwrap();
         assert_eq!(input, "original");
         assert!(!world.home("work/new").exists());
+        world.assert_clean();
+    }
+
+    #[test]
+    fn credentials_are_not_cloned() {
+        let world = World::new();
+        for workspace in ["", ".ssh"] {
+            let workspace = world.home(workspace);
+            let options = ["--clone", "--workspace", workspace.to_str().unwrap()];
+            let output = world.shell(&options, "cat id .ssh/id");
+            assert_eq!(expect(&output, 125), "");
+            assert!(stderr(&output).contains("would expose"));
+        }
         world.assert_clean();
     }
 
@@ -514,6 +605,13 @@ mod macos {
         ]);
         expect(&output, 125);
         assert!(stderr(&output).contains("would expose"));
+        // The caches are shared, too.
+        let mut command = world.command(&["run", "--sandbox", "--image", "a", "--", "true"]);
+        command.env("MEMCAGE_MSB", &program);
+        command.env("MEMCAGE_CACHE_DIR", world.home(".ssh/cache"));
+        let output = command.output().unwrap();
+        expect(&output, 125);
+        assert!(stderr(&output).contains("would expose"));
         let missing = world.run(&["run", "--sandbox", "--image", "a", "--", "true"]);
         expect(&missing, 125);
         assert!(stderr(&missing).contains("msb: not found"));
@@ -624,5 +722,68 @@ mod macos {
         session.press("again\n");
         session.wait_for_text("got <again>");
         assert_eq!(wait_for_exit(&mut session.child), 6);
+    }
+
+    /// Shell script with job control. Runs `command` under supervision until it is
+    /// suspended, and then `rest`.
+    ///
+    /// `command` should start programs in the background and `wait` for them. A
+    /// shell that uses `vfork` cannot be suspended while it starts one in the
+    /// foreground.
+    fn job_control(world: &World, command: &str, rest: &str) -> Session {
+        let script = format!("set -m\n{MEMCAGE} cap -- /bin/sh -c '{command}'\n{rest}");
+        let mut shell = world.program("/bin/bash");
+        shell.args(["-c", &script]);
+        Session::start(shell)
+    }
+
+    #[test]
+    fn suspending_stops_the_whole_command() {
+        let world = World::new();
+        // The background process ignores Ctrl-Z.
+        let command = "perl -e \"\\$| = 1; \\$SIG{TSTP} = q(IGNORE); print qq(\\$\\$ ready); \
+            sleep 60\" & wait";
+        let mut session = job_control(&world, command, "echo suspended; read line; kill -9 %1");
+        session.wait_for_text(" ready");
+        session.press(CTRL_Z);
+        session.wait_for_text("suspended");
+        let child = session.screen.split(" ready").next().unwrap().trim();
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", child])
+            .output();
+        let state = stdout(&output.unwrap());
+        assert!(state.trim().starts_with('T'), "{state:?}");
+        session.press("\n");
+        wait_for_exit(&mut session.child);
+        expect(&world.run(&["gc"]), 0);
+    }
+
+    #[test]
+    fn a_command_gets_the_terminal_after_bg_and_fg() {
+        let world = World::new();
+        let command = "sleep 1 & echo ready; wait; read line; echo \"got <$line>\"; exit 6";
+        let mut session = job_control(&world, command, "bg; fg; echo \"status $?\"");
+        session.wait_for_text("ready");
+        session.press(CTRL_Z);
+        std::thread::sleep(Duration::from_millis(1500));
+        session.press("again\n");
+        session.wait_for_text("got <again>");
+        session.wait_for_text("status 6");
+        assert_eq!(wait_for_exit(&mut session.child), 0);
+    }
+
+    #[test]
+    fn a_background_command_leaves_the_terminal_to_others() {
+        let world = World::new();
+        let other = "bg; /bin/sh -c 'echo other; read line; echo \"other got <$line>\"'";
+        let mut session = job_control(&world, "sleep 0.5 & echo ready; wait", other);
+        session.wait_for_text("ready");
+        session.press(CTRL_Z);
+        session.wait_for_text("other");
+        world.wait_until_clean();
+        std::thread::sleep(Duration::from_millis(200));
+        session.press("hello\n");
+        session.wait_for_text("other got <hello>");
+        wait_for_exit(&mut session.child);
     }
 }

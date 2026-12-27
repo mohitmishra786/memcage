@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use memcage_core::{LeaseHandle, MemoryBudget};
 use memcage_lease::process::{self, ProcessId};
 use memcage_lease::process_group::{DEFAULT_GRACE, LeaderEvent, Lease, shell_exit_code};
-use memcage_lease::reaper::{sweep_orphans, terminate_record};
+use memcage_lease::reaper::{Termination, sweep_orphans, terminate_record};
 use memcage_lease::state::LeaseState;
 use memcage_lease::store::{LeaseRecord, LeaseStore, SqliteStore};
 
@@ -142,9 +142,13 @@ fn the_exit_of_the_leader_is_announced() {
     // Being suspended is not an exit, neither here nor when polling.
     assert_eq!(lease.poll_leader().unwrap(), None);
     lease.signal(libc::SIGSTOP).unwrap();
-    assert!(exited.recv_timeout(Duration::from_millis(50)).is_err());
     let suspended = Some(LeaderEvent::Suspended(libc::SIGSTOP));
-    assert_eq!(lease.poll_leader().unwrap(), suspended);
+    let start = Instant::now();
+    while lease.poll_leader().unwrap() != suspended {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(exited.recv_timeout(Duration::from_millis(50)).is_err());
     lease.signal(libc::SIGCONT).unwrap();
     assert!(exited.recv_timeout(Duration::from_millis(50)).is_err());
     assert_eq!(lease.poll_leader().unwrap(), None);
@@ -212,8 +216,19 @@ fn a_lease_can_be_terminated_from_outside() {
     let (mut lease, tree) = spawn_tree(NESTED, 3);
     lease.observe().unwrap();
     let record = record(&lease, process::current().unwrap());
-    assert!(terminate_record(&record, DEFAULT_GRACE).unwrap());
+    let terminate = |record| terminate_record(record, DEFAULT_GRACE).unwrap();
+    let mut stranger = record.clone();
+    for member in &mut stranger.members {
+        member.started += 1;
+    }
+    let untouched = terminate(&stranger);
+    assert!(matches!(
+        untouched,
+        Termination::Unverified { processes: 3.. }
+    ));
+    assert_eq!(survivors(&tree), tree);
+    assert_eq!(terminate(&record), Termination::Terminated);
     assert_eq!(survivors(&tree), []);
-    assert!(!terminate_record(&record, DEFAULT_GRACE).unwrap());
+    assert_eq!(terminate(&record), Termination::Gone);
     assert_eq!(lease.poll_leader().unwrap(), Some(LeaderEvent::Exited));
 }

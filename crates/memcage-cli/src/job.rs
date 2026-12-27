@@ -16,6 +16,7 @@ use memcage_watchdog::supervisor::{
     EndReason, Outcome, Supervisor, SupervisorConfig, SystemCollector,
 };
 
+use crate::launch;
 use crate::limits::Limits;
 use crate::signals::Signals;
 use crate::terminal::Terminal;
@@ -44,22 +45,28 @@ pub fn prepare() -> Result<(StateDir, SqliteStore)> {
     Ok((state, store))
 }
 
-/// Runs `command` as the lease `lease_id` and returns its exit status.
+/// Runs `command` as the lease `lease_id`, confined to `policy` if there is one,
+/// and returns its exit status.
 ///
 /// `words` is the command line to show in listings.
 pub fn supervise(
     store: &mut SqliteStore,
     lease_id: String,
-    mut command: Command,
+    command: &Command,
+    policy: Option<&str>,
     words: &[String],
     limits: &Limits,
 ) -> Result<u8> {
     let signals = Signals::collect()?;
     let terminal = Terminal::foreground();
+    let (mut helper, gate) = launch::prepare(command, policy)?;
     if let Some(terminal) = &terminal {
-        terminal.lend_on_exec(&mut command);
+        terminal.lend_on_exec(&mut helper);
     }
-    let lease = Lease::spawn_as(lease_id, &mut command, limits.grace)?;
+    let lease = Lease::spawn_as(lease_id, &mut helper, limits.grace)?;
+    if let Some(terminal) = &terminal {
+        terminal.lent_to(lease.handle().pgid);
+    }
     store.upsert(&LeaseRecord {
         handle: lease.handle().clone(),
         state: LeaseState::Active,
@@ -72,6 +79,8 @@ pub fn supervise(
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs()),
     })?;
+    // From here on, the next command can clean up if this process is killed.
+    gate.open()?;
     let config = SupervisorConfig {
         engine: limits.engine,
         ..SupervisorConfig::default()
@@ -83,9 +92,12 @@ pub fn supervise(
         SystemCollector,
         Arc::new(Reporter),
     )?;
-    signals.forward(supervisor.stop_handle())?;
-    let outcome = supervisor.run(store, &mut |lease, _signal| match &terminal {
-        Some(terminal) => terminal.suspend_with(lease),
+    signals.forward(
+        supervisor.stop_handle(),
+        terminal.as_ref().map(Terminal::resumer),
+    )?;
+    let outcome = supervisor.run(store, &mut |lease, signal| match &terminal {
+        Some(terminal) => terminal.suspend_with(lease, signal),
         // Somebody else suspended it, and is expected to resume it.
         None => Ok(()),
     })?;

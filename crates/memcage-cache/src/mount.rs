@@ -206,6 +206,14 @@ impl CacheRoot {
         }
     }
 
+    /// Waits for other sweeps to end and keeps new ones waiting until the
+    /// returned value is dropped.
+    pub(crate) fn lock_sweep(&self) -> Result<File> {
+        let lock = self.lock_file(Path::new("sweep"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
     /// Opens the lock file of `entry`. Lock files are empty and stay in place,
     /// because deleting one that another process opened would split the lock.
     fn lock_file(&self, entry: &Path) -> Result<File> {

@@ -13,32 +13,68 @@ use crate::process::{ProcessId, ProcessInfo};
 /// Set of live processes that descend from a lease's leader.
 #[derive(Debug, Clone, Default)]
 pub struct Tracker {
-    pgid: i32,
+    group: Option<i32>,
+    reserved: bool,
     known: HashMap<i32, u64>,
 }
 
 impl Tracker {
     /// Starts tracking the group `pgid` from processes known to belong to it.
+    ///
+    /// The ID of the group must stay reserved: its leader is a child that is not
+    /// reaped before the tracker is dropped.
     #[must_use]
     pub fn new(pgid: i32, roots: impl IntoIterator<Item = ProcessId>) -> Self {
         Self {
-            pgid,
+            reserved: true,
+            ..Self::unreserved(Some(pgid), roots)
+        }
+    }
+
+    /// Starts tracking processes whose group may end at any time, after which
+    /// its ID can be reused. The group is given up as soon as that may have
+    /// happened. Without a `group`, only `roots` and their descendants are
+    /// tracked.
+    #[must_use]
+    pub fn unreserved(group: Option<i32>, roots: impl IntoIterator<Item = ProcessId>) -> Self {
+        Self {
+            group,
+            reserved: false,
             known: roots.into_iter().map(|id| (id.pid, id.started)).collect(),
         }
     }
 
-    /// Updates the set from a process table and reports whether it changed.
+    /// ID of the tracked group, unless it was given up.
+    #[must_use]
+    pub const fn group(&self) -> Option<i32> {
+        self.group
+    }
+
+    /// Reports whether the ID of the tracked group may have been reused.
     ///
-    /// The caller must be sure that the group ID was not reused since the last
-    /// update: the group's leader is unreaped, or a known member is still in it.
+    /// That needs an empty group and then a new process with the same ID, which
+    /// becomes the leader. A process without a known relative is not a sign of
+    /// it: its parent may have started it just before it exited.
+    fn may_be_reused(&self, group: i32, table: &[ProcessInfo]) -> bool {
+        let mut members = table.iter().filter(|entry| entry.pgid == group).peekable();
+        members.peek().is_none()
+            || members.any(|entry| {
+                entry.id.pid == group && self.known.get(&group) != Some(&entry.id.started)
+            })
+    }
+
+    /// Updates the set from a process table and reports whether it changed.
     pub fn observe(&mut self, table: &[ProcessInfo]) -> bool {
+        if !self.reserved {
+            self.group = self.group.filter(|&id| !self.may_be_reused(id, table));
+        }
         let previous = std::mem::take(&mut self.known);
         let mut children: HashMap<i32, Vec<&ProcessInfo>> = HashMap::new();
         let mut pending = Vec::new();
         for entry in table {
             children.entry(entry.parent).or_default().push(entry);
             let id = entry.id;
-            if entry.pgid == self.pgid || previous.get(&id.pid) == Some(&id.started) {
+            if Some(entry.pgid) == self.group || previous.get(&id.pid) == Some(&id.started) {
                 pending.push(id);
             }
         }
@@ -137,6 +173,47 @@ mod tests {
         tracker.observe(&[entry(10, 5, 1, 10), entry(12, 7, 10, 12)]);
         tracker.observe(&[entry(10, 5, 1, 10), entry(12, 9, 1, 12)]);
         assert_eq!(pids(&tracker), [10]);
+    }
+
+    #[test]
+    fn a_group_that_may_be_a_new_one_is_given_up() {
+        let member = ProcessId {
+            pid: 11,
+            started: 6,
+        };
+        let start = || {
+            let mut tracker = Tracker::unreserved(Some(10), [member]);
+            tracker.observe(&[entry(11, 6, 1, 10), entry(12, 7, 11, 12)]);
+            assert_eq!(tracker.group(), Some(10));
+            tracker
+        };
+        // 13 was started by 11 just before that exited.
+        let mut tracker = start();
+        tracker.observe(&[entry(12, 7, 1, 12), entry(13, 8, 1, 10)]);
+        assert_eq!(pids(&tracker), [12, 13]);
+
+        // The group ended, and later another program got its ID.
+        let mut tracker = start();
+        tracker.observe(&[entry(12, 7, 1, 12)]);
+        tracker.observe(&[entry(12, 7, 1, 12), entry(14, 9, 1, 10)]);
+        assert_eq!((pids(&tracker), tracker.group()), (vec![12], None));
+
+        // The same between two updates.
+        let mut tracker = start();
+        tracker.observe(&[entry(12, 7, 1, 12), entry(10, 9, 1, 10)]);
+        assert_eq!((pids(&tracker), tracker.group()), (vec![12], None));
+    }
+
+    #[test]
+    fn without_a_group_only_descendants_are_followed() {
+        let root = ProcessId {
+            pid: 12,
+            started: 7,
+        };
+        let mut tracker = Tracker::unreserved(None, [root]);
+        // The kernel may have processes in the group 0.
+        tracker.observe(&[entry(2, 0, 0, 0), entry(12, 7, 1, 12), entry(13, 8, 12, 12)]);
+        assert_eq!(pids(&tracker), [12, 13]);
     }
 
     #[test]

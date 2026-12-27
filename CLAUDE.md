@@ -17,7 +17,9 @@ scripts/clippy-macos.sh    # on Linux, after: rustup target add aarch64-apple-da
 ```
 
 Linux runs only the platform-independent tests. After a push to `feat/**`, wait
-for CI on `macos-26` and `macos-15`, which runs the rest:
+for CI on `macos-26` and `macos-15`, which runs the rest. A push that changes only
+Markdown or `docs/` does not start CI; start it by hand (`workflow_dispatch`) if
+it is needed. CI runs:
 
 ```sh
 cargo test -p memcage-lease --test teardown             # process groups, orphans

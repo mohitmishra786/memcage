@@ -69,13 +69,20 @@ impl CacheReport {
 ///
 /// Entries in use count towards the cap but are skipped, so the caches can stay
 /// above it while commands run. An entry disappears in one step: it is renamed
-/// out of the way before it is deleted, so no tool ever sees half of it.
+/// out of the way before it is deleted, so no tool ever sees half of it. Only one
+/// sweep runs at a time, and the others wait for it.
 ///
 /// # Errors
 ///
 /// Returns an error when an entry cannot be measured or deleted.
 pub fn sweep(root: &CacheRoot, cap_bytes: u64, dry_run: bool) -> Result<CacheReport> {
     let trash = root.path().join(TRASH);
+    // Two sweeps at once would each evict enough to get below the cap.
+    let _only = if dry_run {
+        None
+    } else {
+        Some(root.lock_sweep()?)
+    };
     if !dry_run {
         // Left behind by a sweep that was interrupted.
         remove_tree(&trash)?;
@@ -132,12 +139,14 @@ fn entries(root: &CacheRoot) -> Result<Vec<(PathBuf, PathBuf)>> {
             entries.push((path, name.to_owned()));
             continue;
         }
-        let children = match fs::read_dir(&path) {
-            Ok(children) => children,
+        // Following a symlink would evict directories that are not caches.
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => continue,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
-        };
-        for child in children {
+        }
+        for child in fs::read_dir(&path)? {
             let child = child?;
             let lock = if kind == CacheKind::CargoTarget {
                 name.join(child.file_name())
@@ -177,23 +186,16 @@ fn discard(path: &Path, trash: &Path) -> Result<()> {
 }
 
 /// Deletes a tree. Read-only directories, which some tools create, are made
-/// writable first. Another sweep may delete the same tree at the same time.
+/// writable first.
 fn remove_tree(path: &Path) -> Result<()> {
-    for _ in 0..3 {
-        match fs::remove_dir_all(path) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => make_writable(path)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if fs::symlink_metadata(path).is_err() {
-                    return Ok(());
-                }
-            }
-            // The other sweep has just moved something into the tree.
-            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
-            Err(error) => return Err(error.into()),
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            make_writable(path)?;
+            Ok(fs::remove_dir_all(path)?)
         }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
     }
-    Ok(fs::remove_dir_all(path)?)
 }
 
 fn make_writable(root: &Path) -> Result<()> {
@@ -354,6 +356,36 @@ mod tests {
         assert_eq!(fs::read_dir(bundles).unwrap().count(), 0);
         assert!(!caches.exists("cargo-target/a"));
         assert!(outside.path().join("precious").exists());
+    }
+
+    #[test]
+    fn a_symlink_in_place_of_a_cache_is_not_followed() {
+        let caches = Caches::new();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(outside.path().join("project")).unwrap();
+        fs::write(outside.path().join("project/precious"), "x").unwrap();
+        for name in ["cargo-target", "app-bundles"] {
+            let link = caches.root.path().join(name);
+            std::os::unix::fs::symlink(outside.path(), link).unwrap();
+        }
+        assert_eq!(caches.sweep(0, false), CacheReport::default());
+        assert!(outside.path().join("project/precious").exists());
+    }
+
+    #[test]
+    fn sweeps_run_one_at_a_time() {
+        let caches = Caches::new();
+        caches.fill("uv");
+        let running = caches.root.lock_sweep().unwrap();
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| caches.sweep(0, false));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(caches.exists("uv") && !second.is_finished());
+            // A dry run changes nothing, so it need not wait.
+            assert_eq!(caches.sweep(0, true).evicted.len(), 1);
+            drop(running);
+            assert_eq!(second.join().unwrap().evicted.len(), 1);
+        });
     }
 
     #[test]

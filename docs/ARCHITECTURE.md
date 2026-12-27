@@ -23,10 +23,11 @@ not depend on each other, on leases, or on the watchdog; the CLI composes them.
 2. The budget comes from the command line, saved defaults, or the size of the
    physical memory, in this order, and is validated against that size.
 3. The shared caches are locked, and the workspace is cloned if requested.
-4. The CLI builds a `SandboxSpec`, and the selected tier starts the command in a
-   new process group. The group gets the terminal, so Ctrl-C and Ctrl-Z reach the
-   command and not `memcage`.
-5. A lease recording the process group is persisted.
+4. The CLI builds a `SandboxSpec`, and the selected tier builds the command. A
+   helper that will become this command starts in a new process group. The group
+   gets the terminal, so Ctrl-C and Ctrl-Z reach the command and not `memcage`.
+5. A lease recording the process group is persisted, and the helper executes the
+   command.
 6. The watchdog samples the group until its leader exits or a limit is reached.
 7. Every process that is left is terminated. The lease record, the scratch
    directory, and the clone are deleted.
@@ -129,10 +130,17 @@ A lease ties a process group to a budget and a persisted record.
   loses its parent between two samples of the process table is missed, because
   macOS offers unprivileged programs nothing that closes this window.
 - **Termination.** `SIGTERM`, a grace period of 100 ms unless configured, then
-  `SIGKILL`. With the default, no process is left after 200 ms.
+  `SIGKILL`, which is repeated for up to 5 s. Processes that survive even that, for
+  example because a system call does not return, are reported as an error and stay
+  recorded. The tests expect every process to be gone within 200 ms with the
+  default grace period, but the kernel guarantees no such limit.
 - **RAII ownership.** The supervising process owns the lease, and dropping it
   terminates the group. The group leader is not reaped before the group is gone,
-  so that the group ID cannot be reused in between.
+  so that the group ID cannot be reused in between. The sweep has no such hold on
+  the groups it terminates, so it stops signalling a group once that is empty or
+  has a new leader.
+- **Start.** The helper waits until the lease is recorded. If the supervisor is
+  killed before that, the helper exits without executing the command.
 - **Persistence.** Destructors do not run after `SIGKILL` or a power loss, so
   leases are also recorded in SQLite, in a directory only its owner can read.
   Each start sweeps records whose supervisor is gone. Process IDs are reused, so

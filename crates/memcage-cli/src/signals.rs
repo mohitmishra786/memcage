@@ -1,14 +1,24 @@
-//! Turns termination signals into an orderly end of the lease.
+//! Turns termination signals into an orderly end of the lease, and notices when
+//! the shell resumes this program.
 
 use std::io::{self, PipeReader, Read};
-use std::os::fd::IntoRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 
 use memcage_core::Result;
 use memcage_watchdog::supervisor::StopHandle;
 
-const SIGNALS: [i32; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
+use crate::terminal::Resumer;
+
+const SIGNALS: [i32; 5] = [
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTERM,
+    // Sent by the shell after `fg`.
+    libc::SIGCONT,
+];
 
 /// Write end of the pipe that the handler reports to.
 static PIPE: AtomicI32 = AtomicI32::new(-1);
@@ -25,10 +35,15 @@ extern "C" fn report(signal: i32) {
 pub struct Signals(PipeReader);
 
 impl Signals {
-    /// Starts to collect termination signals. Signals that the caller of this
+    /// Starts to collect signals. Signals that the caller of this
     /// program chose to ignore, as `nohup` does, stay ignored.
     pub fn collect() -> Result<Self> {
         let (reader, writer) = io::pipe()?;
+        // A handler must never wait for the thread that it interrupted.
+        // SAFETY: `fcntl` has no memory-safety preconditions here.
+        if unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
         PIPE.store(writer.into_raw_fd(), Ordering::Relaxed);
         for signal in SIGNALS {
             // SAFETY: an all-zero `sigaction` is valid, both pointers are valid,
@@ -52,14 +67,19 @@ impl Signals {
         Ok(Self(reader))
     }
 
-    /// Passes signals on to the supervisor, including any received before.
-    pub fn forward(mut self, supervisor: StopHandle) -> Result<()> {
+    /// Passes signals on to the supervisor or the terminal, including any
+    /// received before.
+    pub fn forward(mut self, supervisor: StopHandle, terminal: Option<Resumer>) -> Result<()> {
         thread::Builder::new()
             .name("memcage-signals".to_owned())
             .spawn(move || {
                 let mut byte = [0];
                 while self.0.read_exact(&mut byte).is_ok() {
-                    supervisor.stop(i32::from(byte[0]));
+                    match (i32::from(byte[0]), &terminal) {
+                        (libc::SIGCONT, Some(terminal)) => terminal.resume(),
+                        (libc::SIGCONT, None) => {}
+                        (signal, _) => supervisor.stop(signal),
+                    }
                 }
             })?;
         Ok(())

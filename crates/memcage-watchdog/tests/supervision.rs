@@ -1,6 +1,6 @@
 //! Supervises real processes with scripted measurements.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -23,13 +23,21 @@ const MIB: u64 = 1024 * 1024;
 struct Script {
     footprints: VecDeque<u64>,
     pressure: PressureLevel,
+    /// Number of processes to wait for before the replay starts.
+    processes: usize,
+    /// Every process that was ever measured.
+    seen: Seen,
 }
+
+type Seen = Arc<Mutex<HashSet<ProcessId>>>;
 
 impl Script {
     fn new(footprints: impl IntoIterator<Item = u64>) -> Self {
         Self {
             footprints: footprints.into_iter().collect(),
             pressure: PressureLevel::Normal,
+            processes: 1,
+            seen: Seen::default(),
         }
     }
 }
@@ -37,6 +45,11 @@ impl Script {
 impl Collector for Script {
     fn footprint_bytes(&mut self, members: &[ProcessId]) -> Result<u64> {
         assert!(!members.is_empty() || self.footprints.len() <= 1);
+        let mut seen = self.seen.lock().unwrap();
+        seen.extend(members);
+        if seen.len() < self.processes {
+            return Ok(MIB);
+        }
         let next = match self.footprints.len() {
             0 | 1 => self.footprints.front().copied(),
             _ => self.footprints.pop_front(),
@@ -88,11 +101,25 @@ const BUDGET: MemoryBudget = MemoryBudget {
     idle_ttl_secs: 0,
 };
 
+fn record(lease: &Lease, budget: MemoryBudget, command: &str) -> LeaseRecord {
+    LeaseRecord {
+        handle: lease.handle().clone(),
+        state: LeaseState::Active,
+        budget,
+        boot_id: process::boot_id().unwrap(),
+        owner: process::current().unwrap(),
+        members: vec![lease.leader()],
+        command: command.to_owned(),
+        created_at: 0,
+    }
+}
+
 struct Case {
     _directory: tempfile::TempDir,
     state: StateDir,
     store: SqliteStore,
     log: Arc<Log>,
+    seen: Seen,
 }
 
 impl Case {
@@ -104,6 +131,7 @@ impl Case {
             store: state.store().unwrap(),
             state,
             log: Arc::default(),
+            seen: Seen::default(),
         }
     }
 
@@ -112,23 +140,13 @@ impl Case {
         script: &str,
         budget: MemoryBudget,
         config: SupervisorConfig,
-        collector: Script,
+        mut collector: Script,
     ) -> Supervisor<Script> {
+        collector.seen = Arc::clone(&self.seen);
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]).stdin(Stdio::null());
         let lease = Lease::spawn(&mut command, DEFAULT_GRACE).unwrap();
-        self.store
-            .upsert(&LeaseRecord {
-                handle: lease.handle().clone(),
-                state: LeaseState::Active,
-                budget,
-                boot_id: process::boot_id().unwrap(),
-                owner: process::current().unwrap(),
-                members: vec![lease.leader()],
-                command: script.to_owned(),
-                created_at: 0,
-            })
-            .unwrap();
+        self.store.upsert(&record(&lease, budget, script)).unwrap();
         Supervisor::new(lease, budget, config, collector, self.log.clone()).unwrap()
     }
 
@@ -140,6 +158,9 @@ impl Case {
             .unwrap();
         assert!(outcome.storage_error.is_none());
         assert_eq!(self.store.list().unwrap(), []);
+        for &member in self.seen.lock().unwrap().iter() {
+            assert!(!process::is_alive(member), "{member:?}");
+        }
         outcome
     }
 }
@@ -174,10 +195,12 @@ fn a_short_command_ends_without_waiting_for_a_sample() {
 #[test]
 fn both_limits_are_announced_before_the_group_is_terminated() {
     let mut case = Case::new();
-    let script = Script::new([1, 85, 90, 120]);
+    let mut script = Script::new([1, 85, 90, 120]);
+    script.processes = 3;
     let config = config(EngineConfig::default());
-    let supervisor = case.supervise("sleep 60 & sleep 60", BUDGET, config, script);
+    let supervisor = case.supervise("sleep 60 & sleep 60 & wait", BUDGET, config, script);
     let outcome = case.finish(supervisor);
+    assert!(case.seen.lock().unwrap().len() >= 3);
     assert_eq!(outcome.reason, EndReason::Enforced(Cause::HardLimit));
     assert_eq!(shell_exit_code(outcome.status), 143);
     assert_eq!(case.log.lines(), ["soft", "hard 120"]);
@@ -241,7 +264,7 @@ fn the_idle_ttl_ends_a_lease_that_uses_no_cpu() {
         ..BUDGET
     };
     let config = config(EngineConfig::default());
-    let supervisor = case.supervise("sleep 60", budget, config, Script::new([1]));
+    let supervisor = case.supervise("sleep 60 & wait", budget, config, Script::new([1]));
     let mut other = case.state.store().unwrap();
     let start = Instant::now();
     let watch = thread::spawn(move || {
@@ -255,6 +278,7 @@ fn the_idle_ttl_ends_a_lease_that_uses_no_cpu() {
     let outcome = case.finish(supervisor);
     watch.join().unwrap();
     assert_eq!(outcome.reason, EndReason::IdleTtl);
+    assert!(case.seen.lock().unwrap().len() >= 2);
     assert!(start.elapsed() >= Duration::from_secs(1));
 }
 
@@ -301,10 +325,13 @@ fn a_failing_measurement_ends_the_lease() {
     command.arg("60");
     let lease = Lease::spawn(&mut command, DEFAULT_GRACE).unwrap();
     let leader = lease.leader();
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    store.upsert(&record(&lease, BUDGET, "sleep 60")).unwrap();
     let config = SupervisorConfig::default();
     let log: Arc<Log> = Arc::default();
     let supervisor = Supervisor::new(lease, BUDGET, config, Broken, log).unwrap();
-    let mut store = SqliteStore::open_in_memory().unwrap();
-    assert!(supervisor.run(&mut store, &mut |_, _| Ok(())).is_err());
+    let error = supervisor.run(&mut store, &mut |_, _| Ok(())).unwrap_err();
+    assert!(error.to_string().contains("broken"), "{error}");
     assert!(!process::is_alive(leader));
+    assert_eq!(store.list().unwrap(), []);
 }

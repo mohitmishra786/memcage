@@ -150,10 +150,21 @@ impl StateDir {
     pub fn create_scratch(&self, lease_id: &str) -> Result<Scratch> {
         let path = self.scratch_path(lease_id)?;
         private_dir(&self.root.join("scratch"))?;
-        private_dir(&path)?;
-        let lock = File::open(&path)?;
-        lock.lock_shared()?;
-        Ok(Scratch { path, _lock: lock })
+        loop {
+            private_dir(&path)?;
+            let lock = match File::open(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                lock => lock?,
+            };
+            lock.lock_shared()?;
+            // A sweep may have deleted the new directory before it was locked.
+            let own = lock.metadata()?;
+            if fs::symlink_metadata(&path)
+                .is_ok_and(|current| (current.dev(), current.ino()) == (own.dev(), own.ino()))
+            {
+                return Ok(Scratch { path, _lock: lock });
+            }
+        }
     }
 
     /// Deletes scratch directories whose supervisor is gone and that belong to

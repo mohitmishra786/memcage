@@ -8,7 +8,7 @@ use memcage_cache::mount::CacheRoot;
 use memcage_core::{MemcageError, Result};
 use memcage_lease::process;
 use memcage_lease::process_group::DEFAULT_GRACE;
-use memcage_lease::reaper::{Verdict, classify, sweep_orphans, terminate_record};
+use memcage_lease::reaper::{Termination, Verdict, classify, sweep_orphans, terminate_record};
 use memcage_lease::store::{LeaseRecord, LeaseStore, StateDir};
 use memcage_watchdog::footprint;
 
@@ -98,22 +98,21 @@ pub fn kill(args: &KillArgs) -> Result<u8> {
             })
             .collect::<Result<_>>()?
     };
-    let boot_id = process::boot_id()?;
     let mut code = 0;
     for record in records {
         let id = &record.handle.lease_id;
-        if terminate_record(&record, grace)? {
-            print(&format!("terminated {id}\n"))?;
-        } else if let Verdict::Unverified { processes } =
-            classify(&record, &boot_id, &process::snapshot()?)
-        {
-            eprintln!(
-                "memcage: left {id} alone: process group {} has {processes} processes, but \
-                 none of them was recorded, so it may belong to another program",
-                record.handle.pgid
-            );
-            code = 1;
-            continue;
+        match terminate_record(&record, grace)? {
+            Termination::Terminated => print(&format!("terminated {id}\n"))?,
+            Termination::Gone => {}
+            Termination::Unverified { processes } => {
+                eprintln!(
+                    "memcage: left {id} alone: process group {} has {processes} processes, but \
+                     none of them was recorded, so it may belong to another program",
+                    record.handle.pgid
+                );
+                code = 1;
+                continue;
+            }
         }
         // A supervisor that is still running has already done this.
         store.remove(id)?;

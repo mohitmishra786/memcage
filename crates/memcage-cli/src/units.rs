@@ -56,8 +56,9 @@ pub fn parse_duration(text: &str) -> Result<Duration> {
         "h" => 3600,
         _ => return Err(error()),
     };
-    let seconds = number.checked_mul(seconds).ok_or_else(error)?;
-    Ok(Duration::from_secs(seconds))
+    // Limits are stored in milliseconds.
+    let milliseconds = number.checked_mul(seconds * 1000).ok_or_else(error)?;
+    Ok(Duration::from_millis(milliseconds))
 }
 
 /// Parses the memory size of a machine to its profile.
@@ -147,7 +148,14 @@ mod tests {
             let expected = Duration::from_millis(milliseconds);
             assert_eq!(parse_duration(text).unwrap(), expected, "{text}");
         }
-        for bad in ["", "m", "1d", "-1", "18446744073709551615h"] {
+        for bad in [
+            "",
+            "m",
+            "1d",
+            "-1",
+            "18446744073709551615h",
+            "18446744073709551615s",
+        ] {
             assert!(parse_duration(bad).is_err(), "{bad}");
         }
     }

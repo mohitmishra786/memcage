@@ -41,8 +41,14 @@ pub fn clone_workspace(source: &Path, destination: &Path) -> Result<CloneMethod>
     }
     let parent = destination
         .parent()
-        .ok_or_else(|| invalid("has no place for its clone"))?
-        .canonicalize()?;
+        .ok_or_else(|| invalid("has no place for its clone"))?;
+    // The parent of a plain name is empty.
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let parent = parent.canonicalize()?;
     if parent.starts_with(&source) {
         return Err(invalid("contains the directory for its clone"));
     }
@@ -232,6 +238,17 @@ mod tests {
         let clone = tree.directory.path().join("clone");
         copy_tree(&tree.source, &clone).unwrap();
         tree.check(&clone);
+    }
+
+    #[test]
+    fn the_destination_can_be_a_plain_name() {
+        let tree = Tree::new();
+        let name = format!("clone-test-{}", std::process::id());
+        // Relative to the directory of this crate, where the tests run.
+        let result = clone_workspace(&tree.source, Path::new(&name));
+        let copied = Path::new(&name).join("sub/file").exists();
+        fs::remove_dir_all(&name).unwrap();
+        assert!(result.is_ok() && copied);
     }
 
     #[test]

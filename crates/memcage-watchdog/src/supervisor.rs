@@ -188,27 +188,45 @@ impl<C: Collector> Supervisor<C> {
     ///
     /// Returns an error when the processes can no longer be observed, measured,
     /// or terminated. The lease is then terminated rather than left without a
-    /// limit.
+    /// limit. Its record stays only if that fails, too.
     pub fn run(
         mut self,
         store: &mut dyn LeaseStore,
         on_suspend: SuspendHook<'_>,
     ) -> Result<Outcome> {
+        match self.watch(store, on_suspend) {
+            Ok(reason) => self.finish(reason, store),
+            Err(error) => {
+                if self.lease.terminate().is_ok() {
+                    // Not worth hiding the first error for.
+                    let _ = store.remove(&self.lease.handle().lease_id);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Enforces the limits until there is a reason to end the lease.
+    fn watch(
+        &mut self,
+        store: &mut dyn LeaseStore,
+        on_suspend: SuspendHook<'_>,
+    ) -> Result<EndReason> {
         let start = Instant::now();
         let mut next_sample = start;
         let mut next_refresh = start;
-        let reason = loop {
+        loop {
             let now = Instant::now();
             if now >= next_refresh {
                 next_refresh = now + self.config.refresh_interval;
                 if let Some(reason) = self.refresh(now - start, store) {
-                    break reason;
+                    return Ok(reason);
                 }
             }
             if now >= next_sample {
                 next_sample = now + self.config.sample_interval;
                 if let Some(reason) = self.sample(now - start, store, on_suspend)? {
-                    break reason;
+                    return Ok(reason);
                 }
             }
             let next = next_sample.min(next_refresh);
@@ -217,14 +235,13 @@ impl<C: Collector> Supervisor<C> {
                 .recv_timeout(next.saturating_duration_since(Instant::now()))
             {
                 // Checked, because the notice also comes if waiting fails.
-                Ok(Wake::LeaderExited) if self.has_exited()? => break EndReason::Exited,
+                Ok(Wake::LeaderExited) if self.has_exited()? => return Ok(EndReason::Exited),
                 Ok(Wake::LeaderExited) => {}
-                Ok(Wake::Stop(signal)) => break EndReason::Requested(signal),
+                Ok(Wake::Stop(signal)) => return Ok(EndReason::Requested(signal)),
                 // The channel stays connected through `self.sender`.
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
             }
-        };
-        self.finish(reason, store)
+        }
     }
 
     fn sample(

@@ -154,14 +154,27 @@ pub fn sweep_orphans(
     Ok(report)
 }
 
+/// Result of [`terminate_record`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Termination {
+    /// The recorded processes were terminated.
+    Terminated,
+    /// None of them was alive any more.
+    Gone,
+    /// Nothing was signalled: the process group exists, but none of its
+    /// processes was recorded.
+    Unverified {
+        /// Number of live processes in the group.
+        processes: usize,
+    },
+}
+
 /// Terminates the recorded processes of a lease from outside its supervisor.
-///
-/// Returns `false` when none of them is alive any more.
 ///
 /// # Errors
 ///
 /// Returns an error when the process table cannot be read or processes survive.
-pub fn terminate_record(record: &LeaseRecord, grace: Duration) -> Result<bool> {
+pub fn terminate_record(record: &LeaseRecord, grace: Duration) -> Result<Termination> {
     let table = process::snapshot()?;
     let mut unowned = record.clone();
     // The supervisor may be alive: it notices that the leader exited.
@@ -169,9 +182,11 @@ pub fn terminate_record(record: &LeaseRecord, grace: Duration) -> Result<bool> {
     match classify(&unowned, &process::boot_id()?, &table) {
         Verdict::Orphaned(confirmed) => {
             terminate_confirmed(record, &confirmed, &table, grace)?;
-            Ok(true)
+            Ok(Termination::Terminated)
         }
-        _ => Ok(false),
+        Verdict::Unverified { processes } => Ok(Termination::Unverified { processes }),
+        // Without an owner, no lease is supervised.
+        Verdict::Gone | Verdict::Supervised => Ok(Termination::Gone),
     }
 }
 
@@ -187,9 +202,8 @@ fn terminate_confirmed(
     let group_confirmed = table
         .iter()
         .any(|entry| entry.pgid == pgid && confirmed.contains(&entry.id));
-    // Zero matches no group, so only the confirmed processes are signalled.
-    let pgid = if group_confirmed { pgid } else { 0 };
-    let mut tracker = Tracker::new(pgid, confirmed.iter().copied());
+    let group = group_confirmed.then_some(pgid);
+    let mut tracker = Tracker::unreserved(group, confirmed.iter().copied());
     tracker.observe(table);
     terminate_group(pgid, &mut tracker, grace)
 }

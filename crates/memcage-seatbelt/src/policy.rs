@@ -156,7 +156,6 @@ impl PolicyOptions {
     ///
     /// Returns an error when `home` cannot be resolved.
     pub fn with_home(mut self, home: &Path) -> Result<Self> {
-        let home = resolve(home)?;
         for name in SENSITIVE {
             // A credential directory may be a symlink. Rules must name its
             // target, and `compile_with` adds the plain location.
@@ -164,7 +163,7 @@ impl PolicyOptions {
                 self.denied_paths.push(redirect_private(&target));
             }
         }
-        self.home = Some(home);
+        self.home = Some(resolve(home)?);
         Ok(self)
     }
 
@@ -511,13 +510,14 @@ mod tests {
     #[test]
     fn a_symlinked_credential_directory_is_denied_at_its_target() {
         let directory = tempfile::tempdir().unwrap();
-        let home = resolve(directory.path()).unwrap();
+        let home = directory.path();
         std::fs::create_dir_all(home.join("dotfiles/ssh")).unwrap();
         std::os::unix::fs::symlink("dotfiles/ssh", home.join(".ssh")).unwrap();
         let options = PolicyOptions::new(SandboxProfile::Workspace)
-            .with_home(directory.path())
+            .with_home(home)
             .unwrap();
-        let grant = home.to_str().unwrap();
+        let grant = resolve(home).unwrap();
+        let grant = grant.to_str().unwrap();
         let policy = compile_with(&spec(&[], &[grant]), &options).unwrap();
         assert!(writes(&policy, &format!("{grant}/dotfiles/a")));
         assert!(!reads(&policy, &format!("{grant}/dotfiles/ssh/id")));

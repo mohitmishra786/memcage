@@ -1,9 +1,9 @@
 //! `memcage` command-line interface.
 
 mod args;
-mod confine;
 mod housekeeping;
 mod job;
+mod launch;
 mod limits;
 mod run;
 mod signals;
@@ -25,8 +25,8 @@ const EXIT_NOT_FOUND: u8 = 127;
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
-    if arguments.next().is_some_and(|first| first == confine::NAME) {
-        return ExitCode::from(confine::main(arguments));
+    if arguments.next().is_some_and(|first| first == launch::NAME) {
+        return ExitCode::from(launch::main(arguments));
     }
     let result = match Cli::parse().command {
         Command::Run(args) => run::run(args),

@@ -133,7 +133,8 @@ impl MsbBackend {
 
     fn locate_with(variable: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
         if let Some(program) = variable("MEMCAGE_MSB") {
-            let program = PathBuf::from(program);
+            // The command may start in another directory.
+            let program = std::path::absolute(program)?;
             return if is_executable(&program) {
                 Ok(Self { program })
             } else {
@@ -382,5 +383,15 @@ mod tests {
                 Err(MemcageError::ExternalTool { .. })
             ));
         }
+    }
+
+    #[test]
+    fn a_relative_msb_does_not_depend_on_the_later_directory() {
+        let locate = |path: &str| {
+            MsbBackend::locate_with(|name| (name == "MEMCAGE_MSB").then(|| path.into()))
+        };
+        let error = locate("src/lib.rs").unwrap_err().to_string();
+        let absolute = std::env::current_dir().unwrap().join("src/lib.rs");
+        assert!(error.contains(absolute.to_str().unwrap()), "{error}");
     }
 }

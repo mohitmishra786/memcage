@@ -149,10 +149,14 @@ impl Lease {
     /// Returns an error when the thread cannot be started.
     pub fn on_exit(&self, notify: impl FnOnce() + Send + 'static) -> Result<()> {
         let pid = self.leader.pid;
+        // The ID of a leader that was reaped may belong to another process.
+        let reaped = self.status.is_some();
         std::thread::Builder::new()
             .name("memcage-wait".to_owned())
             .spawn(move || {
-                exit::wait(pid);
+                if !reaped {
+                    exit::wait(pid);
+                }
                 notify();
             })?;
         Ok(())
@@ -166,7 +170,7 @@ impl Lease {
     pub fn signal(&mut self, signal: i32) -> Result<()> {
         if self.status.is_none() {
             self.observe()?;
-            signal_all(self.handle.pgid, &self.tracker.members(), signal);
+            signal_all(&self.tracker, signal);
         }
         Ok(())
     }
@@ -202,16 +206,17 @@ impl Drop for Lease {
 
 /// Terminates the processes in `tracker`, first politely and then by force.
 ///
-/// The caller must have confirmed that the group is the one it means to signal.
+/// `pgid` only names the lease in an error. The caller must have confirmed that
+/// the group in `tracker` is the one it means to signal.
 pub(crate) fn terminate_group(pgid: i32, tracker: &mut Tracker, grace: Duration) -> Result<()> {
     let start = Instant::now();
     if tracker.is_empty() {
         return Ok(());
     }
     if !grace.is_zero() {
-        signal_all(pgid, &tracker.members(), libc::SIGTERM);
+        signal_all(tracker, libc::SIGTERM);
         // A suspended process handles SIGTERM only after it is resumed.
-        signal_all(pgid, &tracker.members(), libc::SIGCONT);
+        signal_all(tracker, libc::SIGCONT);
         while start.elapsed() < grace {
             std::thread::sleep(POLL_INTERVAL);
             tracker.observe(&process::snapshot()?);
@@ -223,7 +228,7 @@ pub(crate) fn terminate_group(pgid: i32, tracker: &mut Tracker, grace: Duration)
     let deadline = Instant::now() + KILL_TIMEOUT;
     loop {
         // Repeated, because a process may have forked just before it died.
-        signal_all(pgid, &tracker.members(), libc::SIGKILL);
+        signal_all(tracker, libc::SIGKILL);
         std::thread::sleep(POLL_INTERVAL);
         tracker.observe(&process::snapshot()?);
         if tracker.is_empty() {
@@ -238,12 +243,16 @@ pub(crate) fn terminate_group(pgid: i32, tracker: &mut Tracker, grace: Duration)
     }
 }
 
-/// Signals the group, then each member that is no longer in it.
-fn signal_all(pgid: i32, members: &[ProcessId], signal: i32) {
-    signal_group(pgid, signal);
-    for &member in members {
+/// Signals the tracked group, then each member that is not in it.
+fn signal_all(tracker: &Tracker, signal: i32) {
+    let group = tracker.group();
+    if let Some(pgid) = group {
+        signal_group(pgid, signal);
+    }
+    for member in tracker.members() {
         // Checked immediately before signalling, because IDs are reused.
-        if process::lookup(member.pid).is_some_and(|info| info.id == member && info.pgid != pgid) {
+        let info = process::lookup(member.pid);
+        if info.is_some_and(|info| info.id == member && Some(info.pgid) != group) {
             // SAFETY: `kill` has no memory-safety preconditions.
             unsafe { libc::kill(member.pid, signal) };
         }

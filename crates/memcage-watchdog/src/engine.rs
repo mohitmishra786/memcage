@@ -152,26 +152,35 @@ impl Engine {
         let became_critical = self.track_pressure(now, sample.pressure, &mut decision.notices);
         self.track_soft_limit(now, footprint_mb, budget, &mut decision.notices);
 
-        if status == BudgetStatus::HardLimit && self.suspended != Some(Cause::HardLimit) {
+        let reached_hard =
+            status == BudgetStatus::HardLimit && self.suspended != Some(Cause::HardLimit);
+        if reached_hard {
             decision.notices.push(Notice::HardLimit { footprint_mb });
-            decision.action = Some(match self.config.on_hard_limit {
-                HardLimitAction::Stop => self.suspend(Cause::HardLimit),
-                // The safe response, also for actions added later.
-                _ => Action::Terminate(Cause::HardLimit),
-            });
-        } else if became_critical {
-            decision.action = match self.config.on_critical_pressure {
-                CriticalPressureAction::Stop if self.suspended.is_none() => {
-                    Some(self.suspend(Cause::CriticalPressure))
-                }
-                CriticalPressureAction::Kill => Some(Action::Terminate(Cause::CriticalPressure)),
-                _ => None,
-            };
-        } else if self.may_resume(footprint_mb, budget) {
-            self.suspended = None;
-            decision.action = Some(Action::Resume);
         }
+        decision.action = self.respond(reached_hard, became_critical).or_else(|| {
+            self.may_resume(footprint_mb, budget).then(|| {
+                self.suspended = None;
+                Action::Resume
+            })
+        });
         decision
+    }
+
+    /// Picks the strictest response, because an event is reported only once.
+    fn respond(&mut self, reached_hard: bool, became_critical: bool) -> Option<Action> {
+        let on_critical = became_critical.then_some(self.config.on_critical_pressure);
+        // Terminating is the safe response, also for actions added later.
+        if reached_hard && self.config.on_hard_limit != HardLimitAction::Stop {
+            Some(Action::Terminate(Cause::HardLimit))
+        } else if on_critical == Some(CriticalPressureAction::Kill) {
+            Some(Action::Terminate(Cause::CriticalPressure))
+        } else if reached_hard {
+            Some(self.suspend(Cause::HardLimit))
+        } else if on_critical == Some(CriticalPressureAction::Stop) && self.suspended.is_none() {
+            Some(self.suspend(Cause::CriticalPressure))
+        } else {
+            None
+        }
     }
 
     const fn suspend(&mut self, cause: Cause) -> Action {
@@ -222,10 +231,13 @@ impl Engine {
     }
 
     fn may_resume(&self, footprint_mb: u64, budget: &MemoryBudget) -> bool {
-        let below_hard = self.has_left(footprint_mb, budget.hard_limit_mb);
+        let critical = self.pressure == PressureLevel::Critical;
+        let keeps_stopped = self.config.on_critical_pressure == CriticalPressureAction::Stop;
         match self.suspended {
-            Some(Cause::HardLimit) => below_hard,
-            Some(Cause::CriticalPressure) => self.pressure < PressureLevel::Critical,
+            Some(Cause::HardLimit) => {
+                self.has_left(footprint_mb, budget.hard_limit_mb) && !(critical && keeps_stopped)
+            }
+            Some(Cause::CriticalPressure) => !critical,
             None => false,
         }
     }
@@ -317,6 +329,37 @@ mod tests {
         assert_eq!(run.at(2, 900, Normal), Decision::default());
         assert_eq!(run.at(29, 900, Normal), Decision::default());
         assert_eq!(run.at(30, 900, Normal), decision(&[SOFT], None));
+    }
+
+    #[test]
+    fn critical_pressure_terminates_a_lease_at_its_hard_limit() {
+        let mut run = Run::new(EngineConfig {
+            on_hard_limit: HardLimitAction::Stop,
+            on_critical_pressure: CriticalPressureAction::Kill,
+            ..EngineConfig::default()
+        });
+        assert_eq!(
+            run.at(0, 1000, Critical),
+            decision(
+                &[Notice::Pressure(Critical), SOFT, hard(1000)],
+                Some(Action::Terminate(Cause::CriticalPressure))
+            )
+        );
+    }
+
+    #[test]
+    fn critical_pressure_delays_leaving_the_hard_limit() {
+        let mut run = Run::new(EngineConfig {
+            on_hard_limit: HardLimitAction::Stop,
+            on_critical_pressure: CriticalPressureAction::Stop,
+            ..EngineConfig::default()
+        });
+        let suspended = run.at(0, 1000, Normal).action;
+        assert_eq!(suspended, Some(Action::Suspend(Cause::HardLimit)));
+        assert_eq!(run.at(1, 1000, Critical).action, None);
+        assert_eq!(run.at(2, 100, Critical).action, None);
+        assert_eq!(run.at(3, 100, Normal).action, None);
+        assert_eq!(run.at(5, 100, Normal).action, Some(Action::Resume));
     }
 
     #[test]

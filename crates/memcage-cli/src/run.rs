@@ -9,13 +9,13 @@ use memcage_lease::process_group::new_lease_id;
 use memcage_lease::store::{LeaseStore, Scratch, SqliteStore, StateDir};
 use memcage_microvm::backend::{HOST_OVERHEAD_MB, MicroVmBackend, MsbBackend, VmMount, VmSpec};
 use memcage_microvm::workspace::{CloneMethod, clone_workspace};
-use memcage_seatbelt::paths::resolve;
+use memcage_seatbelt::paths::{redirect_private, resolve};
 use memcage_seatbelt::policy::{PolicyOptions, compile_with};
 
 use crate::args::{CapArgs, RunArgs};
 use crate::limits::{self, Limits};
 use crate::units::{format_age, format_bytes, format_mb};
-use crate::{EXIT_NOT_EXECUTABLE, EXIT_NOT_FOUND, confine, job, print};
+use crate::{EXIT_NOT_EXECUTABLE, EXIT_NOT_FOUND, job, print};
 
 /// Where the shared caches appear in a virtual machine.
 const GUEST_CACHES: &str = "/var/cache/memcage";
@@ -32,6 +32,8 @@ pub fn run(args: RunArgs) -> Result<u8> {
     // Held until the command has ended, which keeps a sweep away from it.
     let caches = caches.acquire(&place.workspace, guest_root)?;
     let place = if args.clone {
+        // The copies would be outside the directories that are always denied.
+        refuse_credentials("cloning", [place.workspace.as_path()])?;
         place.cloned_to(&scratch)?
     } else {
         place
@@ -59,18 +61,26 @@ pub fn run(args: RunArgs) -> Result<u8> {
     };
     spec.read_write_paths.push(place.workspace);
 
-    let command = if args.vm.sandbox {
+    let (command, policy) = if args.vm.sandbox {
         limits.budget.hard_limit_mb += HOST_OVERHEAD_MB;
         limits.budget.soft_limit_mb += HOST_OVERHEAD_MB;
         limits.budget.validate(limits.machine)?;
-        virtual_machine(&args, &spec, &caches)?
+        (virtual_machine(&args, &spec, &caches)?, None)
     } else {
         match native(&args, &mut spec, &state, &scratch, &caches)? {
-            Ok(command) => command,
+            Ok((command, policy)) => (command, Some(policy)),
             Err(refusal) => return Ok(refusal.report()),
         }
     };
-    job::supervise(&mut store, lease_id, command, &args.command, &limits)
+    let policy = policy.as_deref();
+    job::supervise(
+        &mut store,
+        lease_id,
+        &command,
+        policy,
+        &args.command,
+        &limits,
+    )
 }
 
 /// Runs a command with limits only, changes a lease, or saves defaults.
@@ -99,12 +109,20 @@ pub fn cap(args: CapArgs) -> Result<u8> {
     let (_, mut store) = job::prepare()?;
     let limits = limits::resolve(&args.limits, &args.actions, args.profile, &store)?;
     let name = &args.command[0];
-    let Some(program) = find_program(name, &std::env::current_dir()?) else {
-        return Ok(Refusal::not_found(name).report());
+    let program = match find_program(name, &std::env::current_dir()?) {
+        Ok(program) => program,
+        Err(refusal) => return Ok(refusal.report()),
     };
     let mut command = Command::new(program);
     command.args(&args.command[1..]);
-    job::supervise(&mut store, new_lease_id()?, command, &args.command, &limits)
+    job::supervise(
+        &mut store,
+        new_lease_id()?,
+        &command,
+        None,
+        &args.command,
+        &limits,
+    )
 }
 
 fn open_store() -> Result<SqliteStore> {
@@ -187,7 +205,8 @@ impl Place {
     }
 }
 
-/// A command that cannot run in the native sandbox.
+/// Why a command cannot run, with the exit status that a shell would use.
+#[derive(Debug, PartialEq, Eq)]
 struct Refusal {
     code: u8,
     reason: String,
@@ -201,20 +220,27 @@ impl Refusal {
         }
     }
 
+    fn not_executable(path: &Path) -> Self {
+        Self {
+            code: EXIT_NOT_EXECUTABLE,
+            reason: format!("{}: not an executable file", path.display()),
+        }
+    }
+
     fn report(&self) -> u8 {
         eprintln!("memcage: {}", self.reason);
         self.code
     }
 }
 
-/// Builds the command that runs `spec` under a Seatbelt policy.
+/// Builds the command that runs `spec` natively, and its Seatbelt policy.
 fn native(
     args: &RunArgs,
     spec: &mut SandboxSpec,
     state: &StateDir,
     scratch: &Scratch,
     caches: &CacheLease,
-) -> Result<std::result::Result<Command, Refusal>> {
+) -> Result<std::result::Result<(Command, String), Refusal>> {
     let mut options = PolicyOptions::new(args.profile);
     if let Some(network) = args.net {
         options.network = network;
@@ -245,8 +271,9 @@ fn native(
         spec.read_write_paths.push(resolve(&temporary)?);
     }
 
-    let Some(program) = find_program(&spec.command, &spec.workdir) else {
-        return Ok(Err(Refusal::not_found(&spec.command)));
+    let program = match find_program(&spec.command, &spec.workdir) {
+        Ok(program) => program,
+        Err(refusal) => return Ok(Err(refusal)),
     };
     if let Some(reason) = unreadable(&program, spec, &options) {
         return Ok(Err(Refusal {
@@ -256,15 +283,18 @@ fn native(
     }
 
     let policy = compile_with(spec, &options)?;
-    let mut command = confine::command(&policy, &program, &spec.args)?;
-    command.current_dir(&spec.workdir).envs(environment);
+    let mut command = Command::new(program);
+    command
+        .args(&spec.args)
+        .current_dir(&spec.workdir)
+        .envs(environment);
     for (name, path) in caches.mounts().iter().flat_map(CacheMount::environment) {
         // An explicit choice of the user precedes the shared caches.
         if std::env::var_os(name).is_none() {
             command.env(name, path);
         }
     }
-    Ok(Ok(command))
+    Ok(Ok((command, policy)))
 }
 
 /// Explains why the sandbox would not let `program` start, if it is hidden with
@@ -290,7 +320,6 @@ fn virtual_machine(args: &RunArgs, spec: &SandboxSpec, caches: &CacheLease) -> R
     let backend = MsbBackend::locate()?;
     let image = args.vm.image.clone().unwrap_or_default();
     let mut vm = VmSpec::new(spec, image)?;
-    refuse_credentials(&vm)?;
     vm.network = args.net.unwrap_or(NetworkMode::Deny);
     vm.initial_memory_mb = args.vm.initial_mem;
     vm.cpus = args.vm.cpus;
@@ -305,24 +334,28 @@ fn virtual_machine(args: &RunArgs, spec: &SandboxSpec, caches: &CacheLease) -> R
             vm.env.push((name.to_owned(), path));
         }
     }
+    // A machine sees a shared directory as a whole, so parts of it cannot be
+    // hidden.
+    let shared = vm.mounts.iter().map(|mount| mount.host_path.as_path());
+    refuse_credentials("sharing", shared)?;
     backend.command(&vm)
 }
 
-/// Rejects shared directories with credentials in them. A machine sees a shared
-/// directory as a whole, so parts of it cannot be hidden.
-fn refuse_credentials(vm: &VmSpec) -> Result<()> {
+/// Rejects `paths` that contain credentials or are part of them. `action` is what
+/// would expose them.
+fn refuse_credentials<'a>(action: &str, paths: impl IntoIterator<Item = &'a Path>) -> Result<()> {
     let Some(home) = home() else { return Ok(()) };
     let denied = PolicyOptions::new(SandboxProfile::Workspace)
         .with_home(&home)?
         .always_denied();
-    for mount in &vm.mounts {
-        let path = &mount.host_path;
+    for path in paths {
+        let path = redirect_private(path);
         if let Some(secret) = denied
             .iter()
-            .find(|secret| secret.starts_with(path) || path.starts_with(secret))
+            .find(|secret| secret.starts_with(&path) || path.starts_with(secret))
         {
             return Err(MemcageError::InvalidSpec(format!(
-                "sharing {} with a virtual machine would expose {}",
+                "{action} {} would expose {}",
                 path.display(),
                 secret.display()
             )));
@@ -343,7 +376,7 @@ fn absolute_variable(name: &str) -> Option<PathBuf> {
 
 /// Finds a program like a shell does: a name with a slash is a path, other names
 /// are looked up in `$PATH`.
-fn find_program(name: &str, workdir: &Path) -> Option<PathBuf> {
+fn find_program(name: &str, workdir: &Path) -> std::result::Result<PathBuf, Refusal> {
     use std::os::unix::fs::PermissionsExt;
 
     let is_executable = |path: &PathBuf| {
@@ -351,12 +384,30 @@ fn find_program(name: &str, workdir: &Path) -> Option<PathBuf> {
             .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
     };
     if name.contains('/') {
-        return Some(workdir.join(name)).filter(is_executable);
+        let path = workdir.join(name);
+        return if is_executable(&path) {
+            Ok(path)
+        } else if path.exists() {
+            Err(Refusal::not_executable(&path))
+        } else {
+            Err(Refusal::not_found(name))
+        };
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|directory| workdir.join(directory).join(name))
-        .find(is_executable)
+    let mut refusal = Refusal::not_found(name);
+    if !name.is_empty() {
+        let directories = std::env::var_os("PATH").unwrap_or_default();
+        for directory in std::env::split_paths(&directories) {
+            let path = workdir.join(directory).join(name);
+            if is_executable(&path) {
+                return Ok(path);
+            }
+            // A later directory may have one that can run.
+            if path.is_file() {
+                refusal = Refusal::not_executable(&path);
+            }
+        }
+    }
+    Err(refusal)
 }
 
 #[cfg(test)]
@@ -369,8 +420,14 @@ mod tests {
         let shell = find_program("sh", root).unwrap();
         assert!(shell.is_absolute() && shell.ends_with("sh"));
         assert_eq!(find_program("bin/sh", root).unwrap(), Path::new("/bin/sh"));
-        for missing in ["no-such-program", "/bin", "./sh", ""] {
-            assert_eq!(find_program(missing, root), None, "{missing}");
+        for (name, code) in [
+            ("no-such-program", EXIT_NOT_FOUND),
+            ("./sh", EXIT_NOT_FOUND),
+            ("", EXIT_NOT_FOUND),
+            ("/bin", EXIT_NOT_EXECUTABLE),
+            ("/etc/passwd", EXIT_NOT_EXECUTABLE),
+        ] {
+            assert_eq!(find_program(name, root).unwrap_err().code, code, "{name}");
         }
     }
 }
