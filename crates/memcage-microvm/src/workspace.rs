@@ -242,11 +242,12 @@ mod tests {
 
     #[test]
     fn the_destination_can_be_a_plain_name() {
-        let tree = Tree::new();
+        let source = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("file"), "original").unwrap();
         let name = format!("clone-test-{}", std::process::id());
         // Relative to the directory of this crate, where the tests run.
-        let result = clone_workspace(&tree.source, Path::new(&name));
-        let copied = Path::new(&name).join("sub/file").exists();
+        let result = clone_workspace(source.path(), Path::new(&name));
+        let copied = Path::new(&name).join("file").exists();
         fs::remove_dir_all(&name).unwrap();
         assert!(result.is_ok() && copied);
     }
