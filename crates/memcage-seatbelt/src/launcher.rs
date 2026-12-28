@@ -742,13 +742,14 @@ fn helper(mut arguments: impl Iterator<Item = OsString>) -> u8 {
     const REFUSED: u8 = 125;
 
     let known = arguments.next().is_some_and(|version| version == PROTOCOL);
-    let mut pipe = || {
-        let number = arguments.next()?.to_str()?.parse().ok()?;
-        take_descriptor(number)
-    };
-    let (true, Some(requests), Some(reports), Some(program)) =
-        (known, pipe(), pipe(), arguments.next())
-    else {
+    let mut number = || arguments.next()?.to_str()?.parse::<RawFd>().ok();
+    // Two owners of one descriptor would both close it.
+    let numbers = number().zip(number()).filter(|(one, other)| one != other);
+    let pipes = numbers.and_then(|(one, other)| {
+        let requests = take_descriptor(one)?;
+        Some((requests, take_descriptor(other)?))
+    });
+    let (true, Some((requests, reports)), Some(program)) = (known, pipes, arguments.next()) else {
         eprintln!("the launch helper is started by other programs only");
         return REFUSED;
     };
@@ -906,6 +907,7 @@ mod tests {
             &["v1", "0", "1", "true"],
             &["v1", "-1", "-1", "true"],
             &["v1", "9998", "9999", "true"],
+            &["v1", "9998", "9998", "true"],
             // The arguments of version 0.1.0, and of a later one.
             &["5", "(version 1)", "true"],
             &["v2", "9998", "9999", "true"],
