@@ -4,9 +4,10 @@
 //! terminates the group and every descendant that left the group while it was
 //! being observed.
 
-use std::io;
+use std::io::{self, IsTerminal};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use memcage_core::{LeaseHandle, MemcageError, Result};
@@ -20,6 +21,9 @@ pub const DEFAULT_GRACE: Duration = Duration::from_millis(100);
 /// Time after `SIGKILL` at which surviving processes are reported as an error.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Time that a terminated session gets to have its last output read.
+const DRAIN_TIME: Duration = Duration::from_millis(100);
+
 /// Interval between checks while a group is exiting.
 const POLL_INTERVAL: Duration = Duration::from_millis(4);
 
@@ -32,6 +36,21 @@ pub enum LeaderEvent {
     Suspended(i32),
 }
 
+/// Ends of the pipes that connect a caller with the leader of a lease.
+///
+/// Each is present if the command was configured with [`Stdio::piped`] for that
+/// stream. All of them convert to an [`OwnedFd`].
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct LeaseStdio {
+    /// Standard input. The command reads its end once this is dropped.
+    pub stdin: Option<ChildStdin>,
+    /// Standard output.
+    pub stdout: Option<ChildStdout>,
+    /// Standard error.
+    pub stderr: Option<ChildStderr>,
+}
+
 /// A running command and all of its descendants.
 #[derive(Debug)]
 pub struct Lease {
@@ -41,6 +60,8 @@ pub struct Lease {
     tracker: Tracker,
     grace: Duration,
     status: Option<ExitStatus>,
+    /// Terminal of a session on macOS, see [`reap`].
+    terminal: Option<OwnedFd>,
 }
 
 impl Lease {
@@ -61,18 +82,85 @@ impl Lease {
     /// Returns an error when `lease_id` is malformed, or when the command
     /// cannot be started or observed.
     pub fn spawn_as(lease_id: String, command: &mut Command, grace: Duration) -> Result<Self> {
-        if !is_valid_lease_id(&lease_id) {
-            return Err(MemcageError::InvalidOption(format!(
-                "malformed lease ID {lease_id:?}"
-            )));
+        check_lease_id(&lease_id)?;
+        Self::own(lease_id, command.process_group(0).spawn()?, grace, None)
+    }
+
+    /// Spawns `command` like [`Lease::spawn_as`], but in a session of its own,
+    /// with `terminal` as its controlling terminal and as its standard input,
+    /// output, and error.
+    ///
+    /// `terminal` is the end of a pseudo-terminal that is meant for the command.
+    /// The caller opens the pair and keeps the other end. That end reports the
+    /// end of the file, or `EIO`, once every process of the lease has let go of
+    /// the terminal.
+    ///
+    /// Read that end while the command runs. A macOS process does not finish its
+    /// exit before its terminal has passed on all output. When the lease is
+    /// terminated, output that nobody reads for 100 ms is discarded.
+    ///
+    /// The leader of the session also leads the process group of the lease, so
+    /// everything else works as with [`Lease::spawn_as`]. `command` must not be
+    /// configured with a process group and cannot be used again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `lease_id` is malformed, `terminal` is not a
+    /// terminal, or the command cannot be started or observed.
+    pub fn spawn_on_terminal(
+        lease_id: String,
+        command: &mut Command,
+        grace: Duration,
+        terminal: OwnedFd,
+    ) -> Result<Self> {
+        check_lease_id(&lease_id)?;
+        if !terminal.is_terminal() {
+            return Err(MemcageError::InvalidOption(
+                "the descriptor for the command is not a terminal".to_owned(),
+            ));
         }
-        let mut child = command.process_group(0).spawn()?;
+        let own_copy = if cfg!(target_os = "macos") {
+            Some(terminal.try_clone()?)
+        } else {
+            None
+        };
+        command.stdin(terminal.try_clone()?);
+        command.stdout(terminal.try_clone()?);
+        command.stderr(terminal);
+        // A process that already leads a group cannot start a session, so this
+        // replaces `process_group` instead of adding to it.
+        // SAFETY: the hook only makes async-signal-safe system calls.
+        unsafe {
+            command.pre_exec(|| {
+                // Standard input is the terminal by now.
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn();
+        // `command` still holds the terminal, which would keep it open.
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Self::own(lease_id, child?, grace, own_copy)
+    }
+
+    /// Takes charge of a child that leads its own process group.
+    fn own(
+        lease_id: String,
+        mut child: Child,
+        grace: Duration,
+        terminal: Option<OwnedFd>,
+    ) -> Result<Self> {
         let pid = child.id().cast_signed();
         let Some(leader) = started_child(pid) else {
             // It exited before it could be observed. It is unreaped, so its
             // group ID cannot have been reused.
             signal_group(pid, libc::SIGKILL);
-            child.wait()?;
+            reap(&mut child, terminal.as_ref())?;
             return Err(io::Error::other("the process table has no entry for a new child").into());
         };
         Ok(Self {
@@ -86,7 +174,22 @@ impl Lease {
             tracker: Tracker::new(pid, [leader]),
             grace,
             status: None,
+            terminal,
         })
+    }
+
+    /// Takes the pipes to the standard streams of the leader. Later calls return
+    /// none.
+    ///
+    /// Take them before a supervisor takes over the lease, and read them while
+    /// it runs. A command that fills a pipe that nobody reads stops there. It
+    /// then uses no CPU time, so an idle TTL ends it.
+    pub fn take_stdio(&mut self) -> LeaseStdio {
+        LeaseStdio {
+            stdin: self.child.stdin.take(),
+            stdout: self.child.stdout.take(),
+            stderr: self.child.stderr.take(),
+        }
     }
 
     /// Identifiers of the lease.
@@ -199,7 +302,7 @@ impl Lease {
         }
         self.observe()?;
         terminate_group(self.handle.pgid, &mut self.tracker, self.grace)?;
-        let status = self.child.wait()?;
+        let status = reap(&mut self.child, self.terminal.as_ref())?;
         self.status = Some(status);
         Ok(status)
     }
@@ -210,6 +313,36 @@ impl Drop for Lease {
         if self.terminate().is_err() && self.status.is_none() {
             signal_group(self.handle.pgid, libc::SIGKILL);
         }
+    }
+}
+
+/// Waits for the leader of a group after the group was terminated.
+///
+/// On macOS, the leader of a session waits in its exit until its terminal has
+/// passed on all output, even after `SIGKILL`. If nobody reads it, only discarding
+/// it helps. That takes a descriptor, so the lease keeps one. It does not keep the
+/// terminal open: the exit of the leader revokes it.
+fn reap(leader: &mut Child, terminal: Option<&OwnedFd>) -> Result<ExitStatus> {
+    let Some(terminal) = terminal else {
+        return Ok(leader.wait()?);
+    };
+    let start = Instant::now();
+    loop {
+        if let Some(status) = leader.try_wait()? {
+            return Ok(status);
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= KILL_TIMEOUT {
+            return Err(MemcageError::TerminationFailed {
+                pgid: leader.id().cast_signed(),
+                survivors: 1,
+            });
+        }
+        if elapsed >= DRAIN_TIME {
+            // SAFETY: `tcflush` has no memory-safety preconditions.
+            unsafe { libc::tcflush(terminal.as_raw_fd(), libc::TCOFLUSH) };
+        }
+        std::thread::sleep(POLL_INTERVAL);
     }
 }
 
@@ -402,6 +535,16 @@ pub fn new_lease_id() -> Result<String> {
     let mut bytes = [0_u8; 6];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn check_lease_id(lease_id: &str) -> Result<()> {
+    if is_valid_lease_id(lease_id) {
+        Ok(())
+    } else {
+        Err(MemcageError::InvalidOption(format!(
+            "malformed lease ID {lease_id:?}"
+        )))
+    }
 }
 
 /// Reports whether `text` has the form of a lease ID.
