@@ -5,16 +5,23 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use memcage_core::{MemcageError, MemoryBudget, PressureLevel, Result, WatchdogCallback};
+use memcage_core::{LeaseEnd, MemcageError, MemoryBudget, PressureLevel, Result, WatchdogCallback};
 use memcage_lease::process::{self, ProcessId};
 use memcage_lease::process_group::{LeaderEvent, Lease};
-use memcage_lease::reaper::{IdleTracker, is_expired};
+use memcage_lease::reaper::IdleTracker;
 use memcage_lease::state::{LeaseEvent, LeaseState};
 use memcage_lease::store::LeaseStore;
 
 use crate::engine::{Action, Cause, Engine, EngineConfig, Sample};
+use crate::idle::{IdleCountdown, Step};
 use crate::notifier::Notifier;
 use crate::{footprint, pressure};
+
+const MIB: u64 = 1024 * 1024;
+
+/// How long the last notifications may delay the end of the supervision. A stuck
+/// callback must never keep it from ending.
+const CALLBACK_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Source of memory measurements.
 pub trait Collector {
@@ -132,7 +139,10 @@ pub struct Supervisor<C> {
     budget: MemoryBudget,
     state: LeaseState,
     idle: IdleTracker,
+    countdown: IdleCountdown,
     peak: u64,
+    /// Footprint of the last sample in bytes.
+    footprint: u64,
     storage_error: Option<MemcageError>,
     sender: Sender<Wake>,
     wakes: Receiver<Wake>,
@@ -166,11 +176,31 @@ impl<C: Collector> Supervisor<C> {
             budget,
             state: LeaseState::Active,
             idle: IdleTracker::default(),
+            countdown: IdleCountdown::default(),
             peak: 0,
+            footprint: 0,
             storage_error: None,
             sender,
             wakes,
         })
+    }
+
+    /// Calls [`WatchdogCallback::on_idle_warning`] this long before the idle TTL
+    /// ends the lease, so that the caller can save what it needs. There is no
+    /// warning by default.
+    ///
+    /// The TTL stays the longest idle time of a lease. A `window` of more than
+    /// half of it is shortened to that half, so one as long as the TTL or longer
+    /// is fine. When the lease becomes active again the countdown starts over,
+    /// and its next idle period causes a new warning.
+    ///
+    /// An announced end is not moved forward. If somebody lowers the TTL below
+    /// the time that the lease has already been idle, it is warned first and
+    /// still gets the window.
+    #[must_use]
+    pub fn with_idle_warning(mut self, window: Duration) -> Self {
+        self.countdown = IdleCountdown::new(window);
+        self
     }
 
     /// Returns a handle that ends the supervision.
@@ -189,11 +219,20 @@ impl<C: Collector> Supervisor<C> {
     /// Returns an error when the processes can no longer be observed, measured,
     /// or terminated. The lease is then terminated rather than left without a
     /// limit. Its record stays only if that fails, too.
+    ///
+    /// # Notifications
+    ///
+    /// However this ends, [`WatchdogCallback::on_ended`] is called once. This
+    /// method waits for callbacks only briefly, so a slow one may get that call
+    /// after it returned. The returned [`Outcome::reason`] depends on no
+    /// callback.
     pub fn run(
         mut self,
         store: &mut dyn LeaseStore,
         on_suspend: SuspendHook<'_>,
     ) -> Result<Outcome> {
+        // Also reported if a collector or a hook panics.
+        self.notifier.set_end(LeaseEnd::Failed);
         match self.watch(store, on_suspend) {
             Ok(reason) => self.finish(reason, store),
             Err(error) => {
@@ -201,6 +240,7 @@ impl<C: Collector> Supervisor<C> {
                     // Not worth hiding the first error for.
                     let _ = store.remove(&self.lease.handle().lease_id);
                 }
+                self.notifier.finish(CALLBACK_TIMEOUT);
                 Err(error)
             }
         }
@@ -218,10 +258,10 @@ impl<C: Collector> Supervisor<C> {
         loop {
             let now = Instant::now();
             if now >= next_refresh {
-                next_refresh = now + self.config.refresh_interval;
-                if let Some(reason) = self.refresh(now - start, store) {
-                    return Ok(reason);
-                }
+                let Some(pause) = self.refresh(now - start, store) else {
+                    return Ok(EndReason::IdleTtl);
+                };
+                next_refresh = now + pause;
             }
             if now >= next_sample {
                 next_sample = now + self.config.sample_interval;
@@ -266,6 +306,7 @@ impl<C: Collector> Supervisor<C> {
             footprint_bytes: self.collector.footprint_bytes(&self.lease.members())?,
             pressure: self.collector.pressure()?,
         };
+        self.footprint = sample.footprint_bytes;
         self.peak = self.peak.max(sample.footprint_bytes);
         let decision = self.engine.step(now, sample, &self.budget);
         for notice in decision.notices {
@@ -287,8 +328,9 @@ impl<C: Collector> Supervisor<C> {
         Ok(self.lease.poll_leader()? == Some(LeaderEvent::Exited))
     }
 
-    /// Reloads the budget and measures idleness.
-    fn refresh(&mut self, now: Duration, store: &mut dyn LeaseStore) -> Option<EndReason> {
+    /// Reloads the budget and measures idleness. Returns the time until the next
+    /// call, or `None` when the idle TTL has run out.
+    fn refresh(&mut self, now: Duration, store: &mut dyn LeaseStore) -> Option<Duration> {
         match store.budget(&self.lease.handle().lease_id) {
             Ok(Some(budget)) => self.budget = budget,
             // The record was deleted. The last known budget stays in force.
@@ -301,16 +343,25 @@ impl<C: Collector> Supervisor<C> {
             .into_iter()
             .filter_map(|member| Some((member, process::cpu_time(member.pid)?)));
         let idle_for = self.idle.record(now, usage);
-        if is_expired(&self.budget, idle_for) {
-            return Some(EndReason::IdleTtl);
-        }
-        let event = match (self.state, idle_for >= self.config.idle_after) {
-            (LeaseState::Active, true) => LeaseEvent::WentIdle,
-            (LeaseState::Idle, false) => LeaseEvent::Resumed,
-            _ => return None,
+        let ttl = Duration::from_secs(self.budget.idle_ttl_secs);
+        let due = match self.countdown.step(idle_for, ttl) {
+            Step::Expire => return None,
+            Step::Warn(remaining) => {
+                self.notifier.warn_idle(remaining);
+                Some(remaining)
+            }
+            Step::Wait(due) => due,
         };
-        self.advance(event, store);
-        None
+        let event = match (self.state, idle_for >= self.config.idle_after) {
+            (LeaseState::Active, true) => Some(LeaseEvent::WentIdle),
+            (LeaseState::Idle, false) => Some(LeaseEvent::Resumed),
+            _ => None,
+        };
+        if let Some(event) = event {
+            self.advance(event, store);
+        }
+        let interval = self.config.refresh_interval;
+        Some(due.map_or(interval, |due| due.min(interval)))
     }
 
     fn advance(&mut self, event: LeaseEvent, store: &mut dyn LeaseStore) {
@@ -331,12 +382,27 @@ impl<C: Collector> Supervisor<C> {
         if reason != EndReason::Exited {
             self.advance(LeaseEvent::ReapRequested, store);
         }
-        let status = self.lease.terminate()?;
+        let end = match reason {
+            EndReason::Exited => LeaseEnd::Exited,
+            EndReason::Enforced(Cause::HardLimit) => LeaseEnd::HardLimit {
+                footprint_mb: self.footprint / MIB,
+            },
+            EndReason::Enforced(Cause::CriticalPressure) => LeaseEnd::CriticalPressure,
+            EndReason::IdleTtl => LeaseEnd::IdleTtl,
+            EndReason::Requested(signal) => LeaseEnd::Requested { signal },
+        };
+        self.notifier.set_end(end);
+        let status = match self.lease.terminate() {
+            Ok(status) => status,
+            Err(error) => {
+                self.notifier.finish(CALLBACK_TIMEOUT);
+                return Err(error);
+            }
+        };
         if let Err(error) = store.remove(&self.lease.handle().lease_id) {
             self.storage_error = Some(error);
         }
-        // Let a last notice through, but never hang on a stuck callback.
-        self.notifier.finish(Duration::from_millis(200));
+        self.notifier.finish(CALLBACK_TIMEOUT);
         Ok(Outcome {
             status,
             reason,
