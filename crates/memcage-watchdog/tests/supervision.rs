@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use memcage_core::{
-    CriticalPressureAction, HardLimitAction, LeaseHandle, MemoryBudget, PressureLevel, Result,
-    WatchdogCallback,
+    CriticalPressureAction, HardLimitAction, LeaseEnd, LeaseHandle, MemoryBudget, PressureLevel,
+    Result, WatchdogCallback,
 };
 use memcage_lease::process::{self, ProcessId};
 use memcage_lease::process_group::{DEFAULT_GRACE, Lease, shell_exit_code};
@@ -84,6 +84,24 @@ impl WatchdogCallback for Log {
     fn on_hard_limit(&self, _lease: &LeaseHandle, footprint_mb: u64) {
         self.0.lock().unwrap().push(format!("hard {footprint_mb}"));
     }
+
+    fn on_idle_warning(&self, _lease: &LeaseHandle, _remaining: Duration) {
+        self.0.lock().unwrap().push("idle".to_owned());
+    }
+
+    fn on_ended(&self, _lease: &LeaseHandle, end: LeaseEnd) {
+        self.0.lock().unwrap().push(format!("{end:?}"));
+    }
+}
+
+/// Waits for the last notification, which may come after the supervision ended.
+/// The watchdog lets go of the callback after that.
+fn settle<T>(callback: &Arc<T>) {
+    let start = Instant::now();
+    while Arc::strong_count(callback) > 1 {
+        assert!(start.elapsed() < Duration::from_secs(10), "still in use");
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn config(engine: EngineConfig) -> SupervisorConfig {
@@ -156,6 +174,7 @@ impl Case {
                 panic!("unexpected suspension by {signal}")
             })
             .unwrap();
+        settle(&self.log);
         assert!(outcome.storage_error.is_none());
         assert_eq!(self.store.list().unwrap(), []);
         for &member in self.seen.lock().unwrap().iter() {
@@ -175,7 +194,7 @@ fn a_command_within_its_budget_is_left_alone() {
     assert_eq!(outcome.reason, EndReason::Exited);
     assert_eq!(shell_exit_code(outcome.status), 3);
     assert_eq!(outcome.peak_footprint_bytes, 70 * MIB);
-    assert_eq!(case.log.lines(), Vec::<String>::new());
+    assert_eq!(case.log.lines(), ["Exited"]);
 }
 
 #[test]
@@ -203,16 +222,18 @@ fn both_limits_are_announced_before_the_group_is_terminated() {
     assert!(case.seen.lock().unwrap().len() >= 3);
     assert_eq!(outcome.reason, EndReason::Enforced(Cause::HardLimit));
     assert_eq!(shell_exit_code(outcome.status), 143);
-    assert_eq!(case.log.lines(), ["soft", "hard 120"]);
+    let end = "HardLimit { footprint_mb: 120 }";
+    assert_eq!(case.log.lines(), ["soft", "hard 120", end]);
 }
 
 #[test]
 fn critical_pressure_terminates_only_on_request() {
-    for (action, reason) in [
-        (CriticalPressureAction::Notify, EndReason::Exited),
+    for (action, reason, end) in [
+        (CriticalPressureAction::Notify, EndReason::Exited, "Exited"),
         (
             CriticalPressureAction::Kill,
             EndReason::Enforced(Cause::CriticalPressure),
+            "CriticalPressure",
         ),
     ] {
         let mut case = Case::new();
@@ -224,7 +245,7 @@ fn critical_pressure_terminates_only_on_request() {
         script.pressure = PressureLevel::Critical;
         let supervisor = case.supervise("sleep 0.3", BUDGET, config(engine), script);
         assert_eq!(case.finish(supervisor).reason, reason);
-        assert_eq!(case.log.lines(), ["Critical"]);
+        assert_eq!(case.log.lines(), ["Critical", end]);
     }
 }
 
@@ -253,7 +274,7 @@ fn a_stopped_group_continues_after_its_budget_was_raised() {
     raise.join().unwrap();
     assert_eq!(shell_exit_code(outcome.status), 5);
     assert_eq!(outcome.budget.hard_limit_mb, 400);
-    assert_eq!(case.log.lines(), ["soft", "hard 120"]);
+    assert_eq!(case.log.lines(), ["soft", "hard 120", "Exited"]);
 }
 
 #[test]
@@ -278,6 +299,8 @@ fn the_idle_ttl_ends_a_lease_that_uses_no_cpu() {
     let outcome = case.finish(supervisor);
     watch.join().unwrap();
     assert_eq!(outcome.reason, EndReason::IdleTtl);
+    // Nobody asked for a warning.
+    assert_eq!(case.log.lines(), ["IdleTtl"]);
     assert!(case.seen.lock().unwrap().len() >= 2);
     assert!(start.elapsed() >= Duration::from_secs(1));
 }
@@ -308,6 +331,7 @@ fn supervision_can_be_ended_from_another_thread() {
     let outcome = case.finish(supervisor);
     stop.join().unwrap();
     assert_eq!(outcome.reason, EndReason::Requested(libc::SIGTERM));
+    assert_eq!(case.log.lines(), ["Requested { signal: 15 }"]);
 }
 
 #[test]
@@ -329,9 +353,183 @@ fn a_failing_measurement_ends_the_lease() {
     store.upsert(&record(&lease, BUDGET, "sleep 60")).unwrap();
     let config = SupervisorConfig::default();
     let log: Arc<Log> = Arc::default();
-    let supervisor = Supervisor::new(lease, BUDGET, config, Broken, log).unwrap();
+    let supervisor = Supervisor::new(lease, BUDGET, config, Broken, log.clone()).unwrap();
     let error = supervisor.run(&mut store, &mut |_, _| Ok(())).unwrap_err();
     assert!(error.to_string().contains("broken"), "{error}");
     assert!(!process::is_alive(leader));
     assert_eq!(store.list().unwrap(), []);
+    settle(&log);
+    assert_eq!(log.lines(), ["Failed"]);
+}
+
+#[test]
+fn a_panicking_collector_ends_the_lease_and_is_reported() {
+    struct Faulty;
+    impl Collector for Faulty {
+        fn footprint_bytes(&mut self, _members: &[ProcessId]) -> Result<u64> {
+            panic!("expected by the test");
+        }
+        fn pressure(&mut self) -> Result<PressureLevel> {
+            Ok(PressureLevel::Normal)
+        }
+    }
+    let mut command = Command::new("/bin/sleep");
+    command.arg("60");
+    let lease = Lease::spawn(&mut command, DEFAULT_GRACE).unwrap();
+    let leader = lease.leader();
+    let log: Arc<Log> = Arc::default();
+    let config = SupervisorConfig::default();
+    let supervisor = Supervisor::new(lease, BUDGET, config, Faulty, log.clone()).unwrap();
+    let run = thread::spawn(move || {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        supervisor.run(&mut store, &mut |_, _| Ok(()))
+    });
+    run.join().unwrap_err();
+    assert!(!process::is_alive(leader));
+    settle(&log);
+    assert_eq!(log.lines(), ["Failed"]);
+}
+
+/// Reacts badly to every notification except the last.
+struct Difficult {
+    log: Log,
+    react: fn(),
+}
+
+impl WatchdogCallback for Difficult {
+    fn on_pressure(&self, _level: PressureLevel) {
+        (self.react)();
+    }
+
+    fn on_soft_limit(&self, _lease: &LeaseHandle) {
+        (self.react)();
+    }
+
+    fn on_hard_limit(&self, _lease: &LeaseHandle, _footprint_mb: u64) {
+        (self.react)();
+    }
+
+    fn on_ended(&self, lease: &LeaseHandle, end: LeaseEnd) {
+        self.log.on_ended(lease, end);
+    }
+}
+
+/// Changes the pressure in every sample, until the footprint jumps.
+struct Restless(u64);
+
+impl Collector for Restless {
+    fn footprint_bytes(&mut self, _members: &[ProcessId]) -> Result<u64> {
+        self.0 += 1;
+        Ok(if self.0 > 40 { 500 * MIB } else { MIB })
+    }
+
+    fn pressure(&mut self) -> Result<PressureLevel> {
+        Ok(if self.0.is_multiple_of(2) {
+            PressureLevel::Normal
+        } else {
+            PressureLevel::Warning
+        })
+    }
+}
+
+#[test]
+fn the_end_is_reported_despite_slow_and_panicking_callbacks() {
+    let slow: fn() = || thread::sleep(Duration::from_millis(40));
+    let faulty: fn() = || panic!("expected by the test");
+    for react in [slow, faulty] {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("60");
+        let lease = Lease::spawn(&mut command, DEFAULT_GRACE).unwrap();
+        let leader = lease.leader();
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let engine = EngineConfig {
+            pressure_settle: Duration::ZERO,
+            ..EngineConfig::default()
+        };
+        let difficult = Arc::new(Difficult {
+            log: Log::default(),
+            react,
+        });
+        let config = config(engine);
+        let supervisor =
+            Supervisor::new(lease, BUDGET, config, Restless(0), difficult.clone()).unwrap();
+        let start = Instant::now();
+        let outcome = supervisor.run(&mut store, &mut |_, _| Ok(())).unwrap();
+        // More notices than fit in the queue never delay the enforcement.
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(outcome.reason, EndReason::Enforced(Cause::HardLimit));
+        assert!(!process::is_alive(leader));
+        settle(&difficult);
+        let lines = difficult.log.lines();
+        assert_eq!(lines, ["HardLimit { footprint_mb: 500 }"]);
+    }
+}
+
+#[test]
+fn an_idle_lease_is_warned_before_its_ttl() {
+    // The second window is longer than the TTL, and counts as half of it.
+    for window in [Duration::from_millis(300), Duration::from_secs(60)] {
+        #[derive(Default)]
+        struct Times(Mutex<Vec<(Instant, Option<Duration>)>>);
+        impl WatchdogCallback for Times {
+            fn on_pressure(&self, _level: PressureLevel) {}
+            fn on_soft_limit(&self, _lease: &LeaseHandle) {}
+            fn on_idle_warning(&self, _lease: &LeaseHandle, remaining: Duration) {
+                let entry = (Instant::now(), Some(remaining));
+                self.0.lock().unwrap().push(entry);
+            }
+            fn on_ended(&self, _lease: &LeaseHandle, end: LeaseEnd) {
+                assert_eq!(end, LeaseEnd::IdleTtl);
+                self.0.lock().unwrap().push((Instant::now(), None));
+            }
+        }
+        let budget = MemoryBudget {
+            idle_ttl_secs: 1,
+            ..BUDGET
+        };
+        let mut command = Command::new("/bin/sleep");
+        command.arg("60");
+        let lease = Lease::spawn(&mut command, DEFAULT_GRACE).unwrap();
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let times: Arc<Times> = Arc::default();
+        // Longer than both windows, which must not make it miss them.
+        let config = SupervisorConfig {
+            refresh_interval: Duration::from_millis(700),
+            ..config(EngineConfig::default())
+        };
+        let supervisor = Supervisor::new(lease, budget, config, Script::new([1]), times.clone())
+            .unwrap()
+            .with_idle_warning(window);
+        let outcome = supervisor.run(&mut store, &mut |_, _| Ok(())).unwrap();
+        assert_eq!(outcome.reason, EndReason::IdleTtl);
+        settle(&times);
+        let times = times.0.lock().unwrap();
+        let [(warned, Some(remaining)), (ended, None)] = times[..] else {
+            panic!("{times:?}");
+        };
+        let effective = window.min(Duration::from_millis(500));
+        assert!(remaining <= effective, "{remaining:?}");
+        assert!(ended - warned >= remaining, "{times:?}");
+    }
+}
+
+#[test]
+fn activity_after_a_warning_keeps_the_lease() {
+    let mut case = Case::new();
+    let budget = MemoryBudget {
+        idle_ttl_secs: 3,
+        ..BUDGET
+    };
+    // Idle for longer than the time until the warning, but not for the TTL.
+    let script = "sleep 2.2; n=0; while [ $n -lt 20000 ]; do n=$((n+1)); done; sleep 2.2";
+    let supervisor = case
+        .supervise(
+            script,
+            budget,
+            config(EngineConfig::default()),
+            Script::new([1]),
+        )
+        .with_idle_warning(Duration::from_millis(1500));
+    assert_eq!(case.finish(supervisor).reason, EndReason::Exited);
+    assert_eq!(case.log.lines(), ["idle", "idle", "Exited"]);
 }

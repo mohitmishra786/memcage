@@ -2,21 +2,22 @@
 
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use memcage_core::{LeaseHandle, PressureLevel, Result, WatchdogCallback};
+use memcage_core::{LeaseHandle, MemcageError, PressureLevel, Result, WatchdogCallback};
 use memcage_lease::process;
 use memcage_lease::process_group::{DEFAULT_GRACE, Lease, shell_exit_code};
 use memcage_lease::reaper::sweep_orphans;
 use memcage_lease::state::LeaseState;
 use memcage_lease::store::{LeaseRecord, LeaseStore, SqliteStore, StateDir};
+use memcage_seatbelt::launcher::{Launcher, PendingLaunch};
 use memcage_watchdog::engine::Cause;
 use memcage_watchdog::pressure;
 use memcage_watchdog::supervisor::{
     EndReason, Outcome, Supervisor, SupervisorConfig, SystemCollector,
 };
 
-use crate::launch;
 use crate::limits::Limits;
 use crate::signals::Signals;
 use crate::terminal::Terminal;
@@ -59,7 +60,7 @@ pub fn supervise(
 ) -> Result<u8> {
     let signals = Signals::collect()?;
     let terminal = Terminal::foreground();
-    let (mut helper, gate) = launch::prepare(command, policy)?;
+    let (mut helper, pending) = held_back(command, policy)?;
     if let Some(terminal) = &terminal {
         terminal.lend_on_exec(&mut helper);
     }
@@ -80,7 +81,11 @@ pub fn supervise(
             .map_or(0, |elapsed| elapsed.as_secs()),
     })?;
     // From here on, the next command can clean up if this process is killed.
-    gate.open()?;
+    // In a thread, because the limits and Ctrl-C apply to the start, too. A start
+    // may take long when macOS checks a new program, but no longer than its lease.
+    let launch = thread::Builder::new()
+        .name("memcage-launch".to_owned())
+        .spawn(move || pending.start())?;
     let config = SupervisorConfig {
         engine: limits.engine,
         ..SupervisorConfig::default()
@@ -103,7 +108,39 @@ pub fn supervise(
     })?;
     // Before anything is printed.
     drop(terminal);
+    let failure = launch.join().ok().and_then(std::result::Result::err);
+    // The helper ends with a status of its own only if it could not start the
+    // command. It may also have been terminated before it got that far.
+    if let Some(error) = failure.filter(|error| {
+        outcome.reason == EndReason::Exited
+            && outcome.status.code() == Some(error.exit_code().into())
+    }) {
+        let program = command.get_program().display();
+        eprintln!("memcage: {program}: {}", MemcageError::from(error));
+    }
     Ok(finish(&outcome))
+}
+
+/// Wraps `command`, so that it starts under `policy` once it is allowed to.
+fn held_back(command: &Command, policy: Option<&str>) -> Result<(Command, PendingLaunch)> {
+    let launcher = Launcher::current_exe()?.timeout(Duration::MAX);
+    let program = command.get_program();
+    let (mut helper, pending) = match policy {
+        Some(policy) => launcher.confined(policy, program)?,
+        None => launcher.unconfined(program)?,
+    };
+    helper.args(command.get_args());
+    // Commands set nothing else that would have to be carried over.
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => helper.env(name, value),
+            None => helper.env_remove(name),
+        };
+    }
+    if let Some(directory) = command.get_current_dir() {
+        helper.current_dir(directory);
+    }
+    Ok((helper, pending))
 }
 
 /// Explains why the command ended and returns the exit status to use.

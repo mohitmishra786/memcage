@@ -10,6 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  ASSET: memcage-aarch64-apple-darwin
 
 jobs:
   build:
@@ -22,24 +23,33 @@ jobs:
         with:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --target aarch64-apple-darwin -p memcage-cli
+      - run: cargo build --release --locked --target aarch64-apple-darwin -p memcage-cli
+      - name: Collect the binary and its checksum
+        run: |
+          set -euo pipefail
+          mkdir dist
+          cp target/aarch64-apple-darwin/release/memcage "dist/$ASSET"
+          cd dist
+          # Names the file without a directory, so that `shasum -c` works
+          # wherever both files are downloaded to.
+          shasum -a 256 "$ASSET" >"$ASSET.sha256"
+          shasum -a 256 -c "$ASSET.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: memcage-aarch64-apple-darwin
-          path: target/aarch64-apple-darwin/release/memcage
+          path: dist/
           if-no-files-found: error
       - if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          asset="${RUNNER_TEMP}/memcage-aarch64-apple-darwin"
-          cp target/aarch64-apple-darwin/release/memcage "$asset"
+          assets=("dist/$ASSET" "dist/$ASSET.sha256")
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$asset" --clobber
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" "$asset" \
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
               --verify-tag \
               --title "$GITHUB_REF_NAME" \
-              --notes "Prebuilt binary for aarch64-apple-darwin."
+              --notes "Prebuilt binary for aarch64-apple-darwin, and its SHA-256 checksum."
           fi

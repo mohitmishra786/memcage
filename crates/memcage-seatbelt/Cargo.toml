@@ -10,9 +10,15 @@ repository.workspace = true
 
 [dependencies]
 memcage-core.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# Its `main` has to call `launcher::dispatch`, so it brings its own harness.
+[[test]]
+name = "launcher"
+harness = false
 
 [lints]
 workspace = true

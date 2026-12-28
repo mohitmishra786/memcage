@@ -6,6 +6,7 @@
 
 pub mod engine;
 pub mod footprint;
+mod idle;
 pub mod notifier;
 pub mod pressure;
 pub mod supervisor;

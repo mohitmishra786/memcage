@@ -9,8 +9,9 @@ machine. It is meant to replace a permanently running container VM for local
 development work.
 
 > **Status:** early. Tier 0, the watchdog, the leases, and the caches are tested on
-> macOS 15 and 26. Tier 1 is implemented, but only tested against a stand-in for
-> `msb`, not yet with a real virtual machine.
+> macOS 15 and 26. Tier 1 (`run --sandbox`) was verified by hand with a real
+> virtual machine on Apple Silicon with `msb` 0.8.7. CI runners have no nested
+> virtualization, so CI tests it against a stand-in for `msb`.
 
 ## Usage
 
@@ -92,12 +93,16 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
 | Crate | Responsibility |
 | --- | --- |
 | [`memcage-core`](crates/memcage-core) | Shared types, traits, errors, and budget math |
-| [`memcage-lease`](crates/memcage-lease) | Process groups, lease lifecycle and storage, idle reaping, orphan sweep |
-| [`memcage-watchdog`](crates/memcage-watchdog) | Physical footprint and VM pressure monitoring |
-| [`memcage-seatbelt`](crates/memcage-seatbelt) | Tier 0 policy compiler and Seatbelt wrapper |
+| [`memcage-lease`](crates/memcage-lease) | Process groups, their pipes and terminals, lease lifecycle and storage, orphan sweep |
+| [`memcage-watchdog`](crates/memcage-watchdog) | Physical footprint and VM pressure monitoring, limits, idle TTL, notifications |
+| [`memcage-seatbelt`](crates/memcage-seatbelt) | Tier 0 policy compiler, Seatbelt wrapper, and launcher for multi-threaded programs |
 | [`memcage-microvm`](crates/memcage-microvm) | Tier 1 microVM backend and APFS copy-on-write workspaces |
 | [`memcage-cache`](crates/memcage-cache) | Shared Cargo, `sccache`, `uv`, and `pnpm` caches with LRU eviction |
 | [`memcage-cli`](crates/memcage-cli) | The `memcage` binary: `run`, `cap`, `ps`, `kill`, `gc` |
+
+The crates can be used as libraries. A program with several threads, such as one
+with an asynchronous runtime, starts confined commands with
+`memcage_seatbelt::launcher`; its documentation has a complete example.
 
 ## Development
 
@@ -116,14 +121,17 @@ Tests of the kernel interfaces only run on macOS. To run them by themselves:
 
 ```sh
 cargo test -p memcage-lease --test teardown             # process groups, orphans
+cargo test -p memcage-lease --test stdio                # pipes, pseudo-terminals
 cargo test -p memcage-seatbelt --test enforcement       # Seatbelt enforcement
+cargo test -p memcage-seatbelt --test launcher          # confined launches
 cargo test -p memcage-watchdog --test live_footprint    # ri_phys_footprint
 cargo test -p memcage-microvm workspace                 # clonefile on APFS
 cargo test -p memcage-cli --test cli                    # the binary, end to end
 ```
 
-CI runs everything on `macos-26` and `macos-15`. Booting a real virtual machine
-is the one test to do by hand, on Apple Silicon with microsandbox installed:
+CI runs all of these on `macos-26` and `macos-15`. Its runners have no nested
+virtualization, so booting a real virtual machine is the one test to do by hand,
+on Apple Silicon with microsandbox installed. It last passed with `msb` 0.8.7:
 
 ```sh
 cargo build --release

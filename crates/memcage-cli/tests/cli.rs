@@ -1,9 +1,7 @@
 //! Runs the `memcage` binary with private state and cache directories.
 
 use std::fs;
-use std::io::Write;
-use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -13,6 +11,7 @@ use memcage_lease::process::{self, ProcessId};
 use memcage_lease::process_group::{DEFAULT_GRACE, Lease};
 use memcage_lease::state::LeaseState;
 use memcage_lease::store::{LeaseRecord, LeaseStore, StateDir};
+use memcage_seatbelt::launcher::Launcher;
 
 const MEMCAGE: &str = env!("CARGO_BIN_EXE_memcage");
 
@@ -190,32 +189,61 @@ fn a_group_without_a_recorded_process_is_not_killed() {
     }
 }
 
+/// Uses the binary like an installed one, from a program with several threads.
 #[test]
-fn a_command_starts_only_after_its_lease_was_recorded() {
+fn other_programs_can_launch_through_the_binary() {
     let world = World::new();
-    for (recorded, code) in [(true, 3), (false, 125)] {
-        let (reader, mut writer) = std::io::pipe().unwrap();
-        let mut helper = world.command(&["__launch", &reader.as_raw_fd().to_string(), ""]);
-        helper.args(["/bin/sh", "-c", "echo x > started; exit 3"]);
-        // SAFETY: `fcntl` is async-signal-safe.
-        unsafe {
-            helper.pre_exec(move || {
-                libc::fcntl(reader.as_raw_fd(), libc::F_SETFD, 0);
-                Ok(())
-            });
-        }
-        let mut child = helper.spawn().unwrap();
+    let launcher = Launcher::program(MEMCAGE).arg("__launch");
+    for start in [true, false] {
+        let (mut command, pending) = launcher.unconfined("/bin/sh").unwrap();
+        command
+            .args(["-c", "echo x > started; echo out; exit 3"])
+            .current_dir(world.home("work"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        let mut lease = Lease::spawn(&mut command, DEFAULT_GRACE).unwrap();
+        let mut stdout = lease.take_stdio().stdout.unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(lease.poll_leader().unwrap(), None);
+        // The lease can be recorded here, before anything runs.
         assert!(!world.home("work/started").exists());
-        if recorded {
-            writer.write_all(&[1]).unwrap();
+        let leader = lease.leader();
+        if start {
+            pending.start().unwrap();
+        } else {
+            // This also happens when the supervisor is killed.
+            drop(pending);
         }
-        // This also happens when the supervisor is killed.
-        drop(writer);
-        assert_eq!(child.wait().unwrap().code(), Some(code));
-        assert_eq!(world.home("work/started").exists(), recorded);
+        let mut output = String::new();
+        stdout.read_to_string(&mut output).unwrap();
+        while lease.poll_leader().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The command keeps the identity of the helper.
+        assert_eq!(lease.leader(), leader);
+        let code = lease.terminate().unwrap().code();
+        assert_eq!(
+            (code, &*output),
+            if start {
+                (Some(3), "out\n")
+            } else {
+                (Some(125), "")
+            }
+        );
+        assert_eq!(world.home("work/started").exists(), start);
         let _ = fs::remove_file(world.home("work/started"));
+    }
+}
+
+#[test]
+fn the_helper_refuses_the_arguments_of_other_versions() {
+    let world = World::new();
+    for arguments in [
+        ["__launch", "5", "", "/bin/echo"],
+        ["__launch", "v9", "5", "6"],
+    ] {
+        let output = world.command(&arguments).arg("ran").output().unwrap();
+        assert_eq!(expect(&output, 125), "");
     }
 }
 
@@ -271,8 +299,10 @@ mod macos {
     use super::*;
     use std::fs::File;
     use std::io::Read;
+    use std::io::Write;
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
     use std::process::Child;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Instant;

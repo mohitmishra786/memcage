@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Mohit Mishra"]
@@ -11,12 +11,12 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/mohitmishra786/memcage"
 
 [workspace.dependencies]
-memcage-core = { path = "crates/memcage-core", version = "0.1.0" }
-memcage-lease = { path = "crates/memcage-lease", version = "0.1.0" }
-memcage-watchdog = { path = "crates/memcage-watchdog", version = "0.1.0" }
-memcage-seatbelt = { path = "crates/memcage-seatbelt", version = "0.1.0" }
-memcage-microvm = { path = "crates/memcage-microvm", version = "0.1.0" }
-memcage-cache = { path = "crates/memcage-cache", version = "0.1.0" }
+memcage-core = { path = "crates/memcage-core", version = "0.1.1" }
+memcage-lease = { path = "crates/memcage-lease", version = "0.1.1" }
+memcage-watchdog = { path = "crates/memcage-watchdog", version = "0.1.1" }
+memcage-seatbelt = { path = "crates/memcage-seatbelt", version = "0.1.1" }
+memcage-microvm = { path = "crates/memcage-microvm", version = "0.1.1" }
+memcage-cache = { path = "crates/memcage-cache", version = "0.1.1" }
 
 clap = { version = "4.6", features = ["derive"] }
 libc = "0.2.192"
