@@ -135,8 +135,17 @@ impl Lease {
         if has_exited(id)? {
             return Ok(Some(LeaderEvent::Exited));
         }
-        let stopped = wait_child(id, libc::WSTOPPED)?;
-        Ok(stopped.map(|(_, signal)| LeaderEvent::Suspended(signal)))
+        match wait_child(id, libc::WSTOPPED) {
+            Ok(stopped) => Ok(stopped.map(|(_, signal)| LeaderEvent::Suspended(signal))),
+            // Linux reports an unreaped child that can no longer stop as
+            // missing. It exited just after the check above.
+            Err(MemcageError::Io(error))
+                if error.raw_os_error() == Some(libc::ECHILD) && has_exited(id)? =>
+            {
+                Ok(Some(LeaderEvent::Exited))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Calls `notify` from another thread as soon as the leader has exited, so
