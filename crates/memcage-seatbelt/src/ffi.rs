@@ -3,8 +3,9 @@
 //! `sandbox_init` allocates memory and loads libraries. POSIX allows neither in
 //! a child of a multi-threaded process between `fork` and `exec`. The reliable
 //! way to start a confined command is therefore a small single-threaded helper
-//! process that calls [`exec`]. [`confine_on_exec`] exists for callers that can
-//! guarantee that they are single-threaded themselves.
+//! process that calls [`exec`], and [`launcher`](crate::launcher) provides one.
+//! [`confine_on_exec`] exists for callers that can guarantee that they are
+//! single-threaded themselves.
 
 use std::process::Command;
 
@@ -42,7 +43,7 @@ pub fn exec(policy: &str, command: &mut Command) -> Result<std::convert::Infalli
 /// The calling process must have a single thread whenever `command` is spawned.
 /// Otherwise another thread may hold a lock of the allocator or the dynamic
 /// loader during the `fork`, and the child deadlocks or corrupts its memory.
-/// Prefer a helper process that calls [`exec`].
+/// Prefer [`Launcher`](crate::launcher::Launcher).
 ///
 /// # Errors
 ///

@@ -254,6 +254,7 @@ dependencies = [
 name = "memcage-seatbelt"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "memcage-core",
  "tempfile",
 ]
