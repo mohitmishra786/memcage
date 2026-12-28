@@ -3,7 +3,6 @@
 mod args;
 mod housekeeping;
 mod job;
-mod launch;
 mod limits;
 mod run;
 mod signals;
@@ -14,6 +13,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use memcage_core::Result;
+use memcage_seatbelt::launcher;
 
 use args::{Cli, Command};
 
@@ -24,10 +24,8 @@ const EXIT_NOT_EXECUTABLE: u8 = 126;
 const EXIT_NOT_FOUND: u8 = 127;
 
 fn main() -> ExitCode {
-    let mut arguments = std::env::args_os().skip(1);
-    if arguments.next().is_some_and(|first| first == launch::NAME) {
-        return ExitCode::from(launch::main(arguments));
-    }
+    // Commands start through a copy of this program, which ends here.
+    launcher::dispatch();
     let result = match Cli::parse().command {
         Command::Run(args) => run::run(args),
         Command::Cap(args) => run::cap(args),
