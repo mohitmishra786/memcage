@@ -11,7 +11,7 @@ mod sandbox;
 
 pub use budget::{BudgetStatus, MachineProfile, MemoryBudget};
 pub use error::{MemcageError, Result};
-pub use lease::LeaseHandle;
+pub use lease::{LeaseEnd, LeaseHandle};
 pub use options::{CriticalPressureAction, HardLimitAction, NetworkMode, SandboxProfile};
 pub use pressure::{PressureLevel, WatchdogCallback};
 pub use sandbox::{SandboxSpec, SandboxTier};
