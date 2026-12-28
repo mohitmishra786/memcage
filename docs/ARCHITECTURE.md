@@ -24,7 +24,8 @@ not depend on each other, on leases, or on the watchdog; the CLI composes them.
    physical memory, in this order, and is validated against that size.
 3. The shared caches are locked, and the workspace is cloned if requested.
 4. The CLI builds a `SandboxSpec`, and the selected tier builds the command. A
-   helper that will become this command starts in a new process group. The group
+   helper that will become this command starts in a new process group (see
+   [Launching](#launching)). The group
    gets the terminal, so Ctrl-C and Ctrl-Z reach the command and not `memcage`.
 5. A lease recording the process group is persisted, and the helper executes the
    command.
@@ -77,11 +78,36 @@ can never inject policy rules. Seatbelt matches resolved paths, so symlinks are
 resolved first, and `/var`, `/tmp`, and `/etc` are rewritten to `/private`.
 
 `sandbox_init` allocates memory, which is not allowed between `fork` and `exec`
-in a process with several threads. The CLI therefore starts itself again as a
-small single-threaded helper that applies the policy and then executes the
-command. Every descendant inherits the policy, and none can remove it.
+in a process with several threads. A [helper process](#launching) therefore
+applies the policy and then executes the command. Every descendant inherits the
+policy, and none can remove it.
 
 Tier 0 adds no memory overhead, but the command shares the host kernel.
+
+## Launching
+
+`memcage_seatbelt::launcher` starts every command through a helper process, for
+the CLI and for any other program. The helper is the calling program itself, once
+its `main` calls `launcher::dispatch`, another program that cooperates, or an
+installed `memcage`.
+
+1. The helper starts with two pipes and greets with its process ID.
+2. The launcher answers with the policy. That is also the permission to run, so
+   the caller can record the process first.
+3. The helper applies the policy and executes the command. If either fails, it
+   reports the reason and exits with 125, 126, or 127.
+
+- **Threads.** Between `fork` and `exec`, only two `fcntl` calls are added to what
+  the standard library does. They make the pipes inheritable in the new process
+  alone, so a process that another thread starts at the same time gets neither.
+- **Failing closed.** If the launcher ends, sends an incomplete policy, or never
+  allows the start, the helper exits without executing anything. A helper of
+  another version refuses before the command could run.
+- **Success.** On macOS the kernel announces the `exec`. The end of a pipe is not
+  enough there, because macOS cannot create a pipe that is close-on-exec from the
+  start, and an unrelated new process may hold a copy of it.
+- **Privacy.** The policy names private directories, and does not appear in the
+  process list.
 
 ## Tier 1: microVMs
 
@@ -142,13 +168,18 @@ A lease ties a process group to a budget and a persisted record.
   has a new leader.
 - **Start.** The helper waits until the lease is recorded. If the supervisor is
   killed before that, the helper exits without executing the command.
+- **Streams.** `Lease::take_stdio` hands out the pipes of a command.
+  `Lease::spawn_on_terminal` starts it on a pseudo-terminal that the caller
+  opened. The command then leads a session, and with it the process group of the
+  lease.
 - **Persistence.** Destructors do not run after `SIGKILL` or a power loss, so
   leases are also recorded in SQLite, in a directory only its owner can read.
   Each start sweeps records whose supervisor is gone. Process IDs are reused, so
   the sweep signals a group only when the boot matches and a recorded member is
   still alive with the same start time. Other groups are reported, not signalled.
 - **Idle TTL.** A lease is idle while its processes use no CPU time at all. After
-  its TTL it is reaped.
+  its TTL it is reaped. A supervisor can ask for a warning before that, see
+  [Watchdog](#watchdog).
 
 ```text
 Active ⇄ Idle
@@ -179,13 +210,25 @@ command. The footprint is summed over every process of the lease.
 | Footprint reaches the hard limit | `on_hard_limit`, then terminate the group, or suspend it if configured |
 | System pressure changes | `WatchdogCallback::on_pressure` |
 | System pressure becomes critical | Nothing further, or suspend or terminate the group if configured |
+| Idle TTL is about to run out | `on_idle_warning`, if a warning window was set |
+| Supervision is over, for any reason | `on_ended` |
 
 - **Hysteresis.** A limit counts as left once the footprint is 5 % below it, and
   soft-limit notices are at least 30 s apart. Rising pressure is reported at
   once, falling pressure after it stayed lower for 2 s. None of this delays the
   hard limit.
 - **Callbacks** run on their own thread behind a short queue. Enforcement never
-  waits for one, so a callback that hangs costs notices, not protection.
+  waits for one, so a callback that hangs costs notices, not protection. One that
+  panics misses only the notice it panicked in.
+- **End of a lease.** `on_ended` does not go through the queue, so a full queue
+  cannot drop it. It is called once, after everything else, also when the
+  supervision fails. A callback that never returns cannot be told anything; the
+  `Outcome` that `Supervisor::run` returns does not depend on callbacks.
+- **Idle warning.** With `Supervisor::with_idle_warning`, the warning comes one
+  window before the TTL, which stays the longest idle time. The window is at most
+  half the TTL, so that short pauses do not cause a warning each. Activity cancels
+  the countdown. An announced end is never moved forward: if the TTL is lowered
+  below the current idle time, the lease is warned first and gets the window.
 - **Suspended groups** resume when the reason is gone: the budget was raised, or
   the pressure is no longer critical. The budget is read from the lease database
   every 500 ms, so another process can change it.

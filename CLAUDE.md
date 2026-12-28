@@ -23,7 +23,9 @@ it is needed. CI runs:
 
 ```sh
 cargo test -p memcage-lease --test teardown             # process groups, orphans
+cargo test -p memcage-lease --test stdio                # pipes, pseudo-terminals
 cargo test -p memcage-seatbelt --test enforcement       # Seatbelt enforcement
+cargo test -p memcage-seatbelt --test launcher          # confined launches
 cargo test -p memcage-watchdog --test live_footprint    # ri_phys_footprint
 cargo test -p memcage-microvm workspace                 # clonefile on APFS
 cargo test -p memcage-cli --test cli                    # the binary, end to end
