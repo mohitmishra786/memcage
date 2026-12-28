@@ -94,6 +94,16 @@ impl WatchdogCallback for Log {
     }
 }
 
+/// Waits for the last notification, which may come after the supervision ended.
+/// The watchdog lets go of the callback after that.
+fn settle<T>(callback: &Arc<T>) {
+    let start = Instant::now();
+    while Arc::strong_count(callback) > 1 {
+        assert!(start.elapsed() < Duration::from_secs(10), "still in use");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn config(engine: EngineConfig) -> SupervisorConfig {
     SupervisorConfig {
         engine,
@@ -164,6 +174,7 @@ impl Case {
                 panic!("unexpected suspension by {signal}")
             })
             .unwrap();
+        settle(&self.log);
         assert!(outcome.storage_error.is_none());
         assert_eq!(self.store.list().unwrap(), []);
         for &member in self.seen.lock().unwrap().iter() {
@@ -347,20 +358,8 @@ fn a_failing_measurement_ends_the_lease() {
     assert!(error.to_string().contains("broken"), "{error}");
     assert!(!process::is_alive(leader));
     assert_eq!(store.list().unwrap(), []);
+    settle(&log);
     assert_eq!(log.lines(), ["Failed"]);
-}
-
-/// Waits until `log` ends with `line`.
-fn wait_for(log: &Log, line: &str) {
-    let start = Instant::now();
-    while log.lines().last().is_none_or(|last| last != line) {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "{:?}",
-            log.lines()
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
 }
 
 #[test]
@@ -387,7 +386,8 @@ fn a_panicking_collector_ends_the_lease_and_is_reported() {
     });
     run.join().unwrap_err();
     assert!(!process::is_alive(leader));
-    wait_for(&log, "Failed");
+    settle(&log);
+    assert_eq!(log.lines(), ["Failed"]);
 }
 
 /// Reacts badly to every notification except the last.
@@ -459,8 +459,9 @@ fn the_end_is_reported_despite_slow_and_panicking_callbacks() {
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(outcome.reason, EndReason::Enforced(Cause::HardLimit));
         assert!(!process::is_alive(leader));
-        wait_for(&difficult.log, "HardLimit { footprint_mb: 500 }");
-        assert_eq!(difficult.log.lines().len(), 1);
+        settle(&difficult);
+        let lines = difficult.log.lines();
+        assert_eq!(lines, ["HardLimit { footprint_mb: 500 }"]);
     }
 }
 
@@ -501,6 +502,7 @@ fn an_idle_lease_is_warned_before_its_ttl() {
             .with_idle_warning(window);
         let outcome = supervisor.run(&mut store, &mut |_, _| Ok(())).unwrap();
         assert_eq!(outcome.reason, EndReason::IdleTtl);
+        settle(&times);
         let times = times.0.lock().unwrap();
         let [(warned, Some(remaining)), (ended, None)] = times[..] else {
             panic!("{times:?}");
