@@ -225,9 +225,10 @@ mod tests {
 
     #[test]
     fn a_full_queue_does_not_drop_the_end() {
-        struct Slow(Mutex<Receiver<()>>, Log);
+        struct Slow(Mutex<Receiver<()>>, Log, SyncSender<()>);
         impl WatchdogCallback for Slow {
             fn on_pressure(&self, level: PressureLevel) {
+                let _ = self.2.try_send(());
                 let _ = self.0.lock().unwrap().recv();
                 self.1.on_pressure(level);
             }
@@ -237,11 +238,17 @@ mod tests {
             }
         }
         let (release, blocker) = sync_channel(0);
-        let slow = Arc::new(Slow(Mutex::new(blocker), Log::default()));
+        let (entered, busy) = sync_channel(1);
+        let slow = Arc::new(Slow(Mutex::new(blocker), Log::default(), entered));
         let notifier = Notifier::new(lease(), slow.clone()).unwrap();
-        let accepted = (0..100)
-            .filter(|_| notifier.send(Notice::Pressure(PressureLevel::Critical)))
-            .count();
+        let notice = Notice::Pressure(PressureLevel::Critical);
+        assert!(notifier.send(notice));
+        // From here on, nothing leaves the queue.
+        busy.recv().unwrap();
+        for _ in 0..QUEUE_LENGTH {
+            assert!(notifier.send(notice));
+        }
+        let accepted = QUEUE_LENGTH + 1;
         assert!(!notifier.send(Notice::HardLimit { footprint_mb: 9 }));
         assert!(!notifier.warn_idle(Duration::from_secs(9)));
         notifier.set_end(LeaseEnd::HardLimit { footprint_mb: 9 });
