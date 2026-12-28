@@ -107,7 +107,8 @@ of the build, and `MicroVmBackend` is the place for another backend.
   interface of its own in any case.
 
 CI checks the command line that `msb` receives with a stand-in. Its runners have
-no nested virtualisation, so booting a real machine is a manual test.
+no nested virtualisation, so booting a real machine is a manual test. It passed on
+Apple Silicon with `msb` 0.8.7.
 
 ## Workspace clones
 

@@ -9,8 +9,9 @@ machine. It is meant to replace a permanently running container VM for local
 development work.
 
 > **Status:** early. Tier 0, the watchdog, the leases, and the caches are tested on
-> macOS 15 and 26. Tier 1 is implemented, but only tested against a stand-in for
-> `msb`, not yet with a real virtual machine.
+> macOS 15 and 26. Tier 1 (`run --sandbox`) was verified by hand with a real
+> virtual machine on Apple Silicon with `msb` 0.8.7. CI runners have no nested
+> virtualization, so CI tests it against a stand-in for `msb`.
 
 ## Usage
 
@@ -122,8 +123,9 @@ cargo test -p memcage-microvm workspace                 # clonefile on APFS
 cargo test -p memcage-cli --test cli                    # the binary, end to end
 ```
 
-CI runs everything on `macos-26` and `macos-15`. Booting a real virtual machine
-is the one test to do by hand, on Apple Silicon with microsandbox installed:
+CI runs all of these on `macos-26` and `macos-15`. Its runners have no nested
+virtualization, so booting a real virtual machine is the one test to do by hand,
+on Apple Silicon with microsandbox installed. It last passed with `msb` 0.8.7:
 
 ```sh
 cargo build --release
