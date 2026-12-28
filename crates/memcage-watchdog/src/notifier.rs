@@ -73,13 +73,10 @@ impl Notifier {
         self.queue.try_send(Message::Notice(notice)).is_ok()
     }
 
-    /// Queues the warning that the idle lease ends after `remaining`, like
+    /// Queues the warning that the idle lease ends at `end`, like
     /// [`Notifier::send`].
-    pub(crate) fn warn_idle(&self, remaining: Duration) -> bool {
-        // Without a representable end, there is nothing to warn about.
-        Instant::now()
-            .checked_add(remaining)
-            .is_some_and(|end| self.queue.try_send(Message::IdleUntil(end)).is_ok())
+    pub(crate) fn warn_idle(&self, end: Instant) -> bool {
+        self.queue.try_send(Message::IdleUntil(end)).is_ok()
     }
 
     /// Sets what is reported as the end of the lease as soon as this notifier is
@@ -204,7 +201,7 @@ mod tests {
         ] {
             assert!(notifier.send(notice));
         }
-        assert!(notifier.warn_idle(Duration::from_secs(9)));
+        assert!(notifier.warn_idle(Instant::now() + Duration::from_secs(9)));
         assert!(notifier.finish(Duration::from_secs(5)));
         assert_eq!(
             *log.0.lock().unwrap(),
@@ -250,7 +247,7 @@ mod tests {
         }
         let accepted = QUEUE_LENGTH + 1;
         assert!(!notifier.send(Notice::HardLimit { footprint_mb: 9 }));
-        assert!(!notifier.warn_idle(Duration::from_secs(9)));
+        assert!(!notifier.warn_idle(Instant::now()));
         notifier.set_end(LeaseEnd::HardLimit { footprint_mb: 9 });
         // Nothing waits for the callback, and the end arrives when it is ready.
         assert!(!notifier.finish(Duration::from_millis(20)));

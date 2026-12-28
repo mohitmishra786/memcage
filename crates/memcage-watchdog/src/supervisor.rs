@@ -196,7 +196,9 @@ impl<C: Collector> Supervisor<C> {
     ///
     /// An announced end is not moved forward. If somebody lowers the TTL below
     /// the time that the lease has already been idle, it is warned first and
-    /// still gets the window.
+    /// still gets the window. A supervisor that is held up for longer than the
+    /// window, for example by a slow [`Collector`], ends the lease at the TTL
+    /// without a warning.
     #[must_use]
     pub fn with_idle_warning(mut self, window: Duration) -> Self {
         self.countdown = IdleCountdown::new(window);
@@ -258,7 +260,7 @@ impl<C: Collector> Supervisor<C> {
         loop {
             let now = Instant::now();
             if now >= next_refresh {
-                let Some(pause) = self.refresh(now - start, store) else {
+                let Some(pause) = self.refresh(now, start, store) else {
                     return Ok(EndReason::IdleTtl);
                 };
                 next_refresh = now + pause;
@@ -330,7 +332,12 @@ impl<C: Collector> Supervisor<C> {
 
     /// Reloads the budget and measures idleness. Returns the time until the next
     /// call, or `None` when the idle TTL has run out.
-    fn refresh(&mut self, now: Duration, store: &mut dyn LeaseStore) -> Option<Duration> {
+    fn refresh(
+        &mut self,
+        now: Instant,
+        start: Instant,
+        store: &mut dyn LeaseStore,
+    ) -> Option<Duration> {
         match store.budget(&self.lease.handle().lease_id) {
             Ok(Some(budget)) => self.budget = budget,
             // The record was deleted. The last known budget stays in force.
@@ -342,12 +349,15 @@ impl<C: Collector> Supervisor<C> {
             .members()
             .into_iter()
             .filter_map(|member| Some((member, process::cpu_time(member.pid)?)));
-        let idle_for = self.idle.record(now, usage);
+        let idle_for = self.idle.record(now - start, usage);
         let ttl = Duration::from_secs(self.budget.idle_ttl_secs);
         let due = match self.countdown.step(idle_for, ttl) {
             Step::Expire => return None,
             Step::Warn(remaining) => {
-                self.notifier.warn_idle(remaining);
+                // Counted from `now`, because reading the budget takes time.
+                if let Some(end) = now.checked_add(remaining) {
+                    self.notifier.warn_idle(end);
+                }
                 Some(remaining)
             }
             Step::Wait(due) => due,

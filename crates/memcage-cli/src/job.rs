@@ -115,10 +115,8 @@ pub fn supervise(
         outcome.reason == EndReason::Exited
             && outcome.status.code() == Some(error.exit_code().into())
     }) {
-        let code = error.exit_code();
         let program = command.get_program().display();
         eprintln!("memcage: {program}: {}", MemcageError::from(error));
-        return Ok(code);
     }
     Ok(finish(&outcome))
 }

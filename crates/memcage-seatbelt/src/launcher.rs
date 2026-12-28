@@ -237,7 +237,8 @@ impl Launcher {
     }
 
     /// Uses the `memcage` executable in `$PATH` as the helper. Whoever can
-    /// change that path or the executable can prevent the confinement.
+    /// change that path or the executable can prevent the confinement. Relative
+    /// entries refer to the current directory of this process.
     ///
     /// # Errors
     ///
@@ -248,8 +249,8 @@ impl Launcher {
 
     fn installed_in(directories: &OsStr) -> Result<Self> {
         std::env::split_paths(directories)
-            .map(|directory| directory.join("memcage"))
-            .find(|program| program.is_absolute() && is_executable(program))
+            .filter_map(|directory| std::path::absolute(directory.join("memcage")).ok())
+            .find(|program| is_executable(program))
             .map(|program| Self::program(program).arg(HELPER))
             .ok_or_else(|| MemcageError::ExternalTool {
                 program: "memcage".to_owned(),
@@ -574,16 +575,6 @@ fn set_nonblocking(descriptor: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads the report of a helper until its end, or until there is nothing more if
-/// `reports` does not block.
-fn read_report(reports: &mut PipeReader) -> std::result::Result<Vec<u8>, LaunchError> {
-    let mut report = Vec::new();
-    match reports.take(MAX_REPORT as u64).read_to_end(&mut report) {
-        Err(error) if error.kind() != io::ErrorKind::WouldBlock => Err(LaunchError::Io(error)),
-        _ => Ok(report),
-    }
-}
-
 /// Notices when the helper becomes the command.
 ///
 /// The end of the report pipe alone would not do. macOS cannot create a pipe that
@@ -591,12 +582,12 @@ fn read_report(reports: &mut PipeReader) -> std::result::Result<Vec<u8>, LaunchE
 /// that moment may keep a copy open for as long as it runs.
 #[cfg(target_os = "macos")]
 mod exec {
-    use std::io::{self, PipeReader};
+    use std::io::{self, PipeReader, Read};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::ptr;
     use std::time::{Duration, Instant};
 
-    use super::{LaunchError, read_report, set_nonblocking};
+    use super::{LaunchError, MAX_REPORT, set_nonblocking};
 
     pub struct Transition {
         queue: OwnedFd,
@@ -650,9 +641,16 @@ mod exec {
             if !self.ended && self.next(deadline)? & libc::NOTE_EXEC != 0 {
                 return Ok(());
             }
-            // It has exited, and wrote its report before that.
+            // It has exited, and wrote its report before that. The end of the pipe
+            // may never come, if another process holds a copy.
             set_nonblocking(reports.as_raw_fd()).map_err(LaunchError::Io)?;
-            let report = read_report(reports)?;
+            let mut report = Vec::new();
+            match reports.take(MAX_REPORT as u64).read_to_end(&mut report) {
+                Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
+                    return Err(LaunchError::Io(error));
+                }
+                _ => {}
+            }
             Err(if report.is_empty() {
                 LaunchError::Io(io::Error::other("terminated before the command started"))
             } else {
@@ -708,11 +706,11 @@ mod exec {
 /// report pipe.
 #[cfg(not(target_os = "macos"))]
 mod exec {
-    use std::io::PipeReader;
+    use std::io::{PipeReader, Read};
     use std::os::fd::AsRawFd;
     use std::time::Instant;
 
-    use super::{LaunchError, read_report, wait_until};
+    use super::{LaunchError, MAX_REPORT, wait_until};
 
     pub struct Transition;
 
@@ -727,11 +725,12 @@ mod exec {
             deadline: Option<Instant>,
         ) -> Result<(), LaunchError> {
             wait_until(reports.as_raw_fd(), libc::POLLIN, deadline)?;
-            let report = read_report(reports)?;
-            if report.is_empty() {
-                Ok(())
-            } else {
-                Err(LaunchError::decode(&report))
+            // Linux keeps a report of this length in one piece, so nothing waits
+            // for the end of the pipe after the deadline.
+            let mut report = [0; MAX_REPORT];
+            match reports.read(&mut report).map_err(LaunchError::Io)? {
+                0 => Ok(()),
+                length => Err(LaunchError::decode(&report[..length])),
             }
         }
     }
@@ -895,6 +894,31 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let expected = Launcher::program(program).arg(HELPER);
         assert_eq!(Launcher::installed_in(&path).unwrap(), expected);
+
+        // An entry relative to the current directory, which is the package.
+        let up = std::env::current_dir().unwrap().components().count();
+        let mut relative: PathBuf = std::iter::repeat_n("..", up).collect();
+        relative.push(directory.path().strip_prefix("/").unwrap());
+        let launcher = Launcher::installed_in(relative.as_os_str()).unwrap();
+        assert!(launcher.program.is_absolute());
+        assert!(is_executable(&launcher.program));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_helper_that_stops_after_its_report_delays_nobody() {
+        let (mut reports, mut report) = io::pipe().unwrap();
+        let error = LaunchError::Execute(io::Error::from_raw_os_error(libc::ENOENT));
+        report.write_all(&error.encode()).unwrap();
+        let start = Instant::now();
+        let deadline = start.checked_add(Duration::from_secs(60));
+        let result = exec::Transition::watch(0)
+            .unwrap()
+            .wait(&mut reports, deadline);
+        // `report` is still open.
+        assert!(matches!(result, Err(LaunchError::Execute(_))));
+        assert!(start.elapsed() < Duration::from_secs(30));
+        drop(report);
     }
 
     #[test]

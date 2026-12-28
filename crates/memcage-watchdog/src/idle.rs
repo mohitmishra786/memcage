@@ -24,6 +24,8 @@ pub struct IdleCountdown {
     window: Duration,
     /// Length of the idle period at which the lease ends, once announced.
     announced: Option<Duration>,
+    /// TTL at the last evaluation.
+    ttl: Option<Duration>,
 }
 
 impl IdleCountdown {
@@ -31,6 +33,7 @@ impl IdleCountdown {
         Self {
             window,
             announced: None,
+            ttl: None,
         }
     }
 
@@ -42,8 +45,11 @@ impl IdleCountdown {
     ///
     /// The TTL may change between calls. An announced end is never moved
     /// forward, and a lease whose TTL is lowered below `idle_for` still gets its
-    /// warning first.
+    /// warning first. In all other cases nothing is idle for longer than the TTL,
+    /// not even if this is called too late for a warning.
     pub fn step(&mut self, idle_for: Duration, ttl: Duration) -> Step {
+        let previous = self.ttl.replace(ttl);
+        let lowered = previous.is_some_and(|previous| previous.is_zero() || ttl < previous);
         if ttl.is_zero() {
             self.announced = None;
             return Step::Wait(None);
@@ -65,8 +71,10 @@ impl IdleCountdown {
         let Some(announced) = self.announced else {
             let end = if idle_for < ttl {
                 ttl
-            } else {
+            } else if lowered {
                 idle_for.saturating_add(window)
+            } else {
+                return Step::Expire;
             };
             self.announced = Some(end);
             return Step::Warn(end - idle_for);
@@ -108,6 +116,14 @@ mod tests {
         let mut idle = IdleCountdown::new(secs(10));
         assert_eq!(idle.step(secs(57), secs(60)), Step::Warn(secs(3)));
         assert_eq!(idle.step(secs(60), secs(60)), Step::Expire);
+        // Too late for a warning.
+        let mut idle = IdleCountdown::new(secs(10));
+        assert_eq!(idle.step(secs(0), secs(60)), wait(50));
+        assert_eq!(idle.step(secs(60), secs(60)), Step::Expire);
+        assert_eq!(
+            IdleCountdown::new(secs(10)).step(secs(61), secs(60)),
+            Step::Expire
+        );
     }
 
     #[test]
@@ -158,7 +174,10 @@ mod tests {
     fn no_ttl_means_no_warning_and_no_end() {
         let mut idle = IdleCountdown::new(secs(10));
         assert_eq!(idle.step(secs(50), secs(60)), Step::Warn(secs(10)));
-        assert_eq!(idle.step(Duration::MAX, secs(0)), Step::Wait(None));
+        assert_eq!(idle.step(secs(500), secs(0)), Step::Wait(None));
+        // Setting one again is like lowering it.
+        assert_eq!(idle.step(secs(501), secs(60)), Step::Warn(secs(10)));
+        assert_eq!(idle.step(secs(511), secs(60)), Step::Expire);
     }
 
     #[test]

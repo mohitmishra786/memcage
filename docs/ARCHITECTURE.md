@@ -228,7 +228,8 @@ command. The footprint is summed over every process of the lease.
   window before the TTL, which stays the longest idle time. The window is at most
   half the TTL, so that short pauses do not cause a warning each. Activity cancels
   the countdown. An announced end is never moved forward: if the TTL is lowered
-  below the current idle time, the lease is warned first and gets the window.
+  below the current idle time, the lease is warned first and gets the window. A
+  supervisor that is held up past the TTL ends the lease without a warning.
 - **Suspended groups** resume when the reason is gone: the budget was raised, or
   the pressure is no longer critical. The budget is read from the lease database
   every 500 ms, so another process can change it.
